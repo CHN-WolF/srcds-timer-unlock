@@ -1,0 +1,21 @@
+# Build artifacts
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.idb
+
+# Runtime logs & backups
+*.log
+*.bak
+*.old
+*.dmp
+*.mdmp
+
+# OS / Editor
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.vs/
