@@ -98,7 +98,7 @@ Verified via binary disassembly of ASRD's `engine.dll` (server and Steam client 
 ### 4.1 Verify Plugin & Patch Status
 
 - Run `plugin_print` in the SRCDS console and confirm:
-  `SRCDS Per-Process Timer Unlock v1.4 (Zero-Driver, VSP002/003)`
+  `SRCDS Per-Process Timer Unlock v1.4.1 (Zero-Driver, VSP002/003)`
 - Check `addons\srcds_timer_unlock\srcds_timer_unlock.log`:
   - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | FixEntityListeners=Off`
   - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000(Patched@0x...) | FixEntityListeners=OK(vec=0x...,cap=0->512,cnt=0)`

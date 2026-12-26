@@ -290,11 +290,17 @@ static void RemoveSleepHooks() {
 //   75 04                    jne NET_SendTo (+0x17)
 //   85 ED                    test ebp, ebp
 //   75 42                    jne NET_SendLong (+0x59)
-// With:
-//   81 FF <imm32>            cmp edi, MaxDirectPacketSize
-//   7F 51                    jg  NET_SendLong (+0x59, preserving esi=1200!)
-//   EB 0D                    jmp NET_SendTo (+0x17)
-//   90 * 13                  nop padding
+// With (23 bytes, ONLY applies to connected players where ebp = INetChannel* != NULL;
+// connectionless A2S_INFO / A2S_RULES / Master queries keep stock 1200B -2 splitting!):
+//   85 ED                    test ebp, ebp
+//   75 06                    jne  +0x0A (connected player path)
+//   3B FE                    cmp  edi, esi                ; connectionless: stock 1200B
+//   7F 51                    jg   NET_SendLong (+0x59)
+//   EB 0D                    jmp  NET_SendTo (+0x17)
+//   81 FF <imm32>            cmp  edi, MaxDirectPacketSize; connected player: direct UDP
+//   7F 47                    jg   NET_SendLong (+0x59, preserving esi=1200!)
+//   EB 03                    jmp  NET_SendTo (+0x17)
+//   90 90 90                 nop padding
 // Restored cleanly on Unload() / DLL_PROCESS_DETACH.
 // ---------------------------------------------------------------------------
 static constexpr size_t kNetPatchSize = 23;
@@ -348,14 +354,26 @@ static bool InstallNetDirectPatch(uint32_t maxDirectPacket, uintptr_t* outAddr) 
     if (matchCount != 1 || !found) return false;
 
     uint8_t patch[kNetPatchSize];
-    patch[0] = 0x81;
-    patch[1] = 0xFF;
-    std::memcpy(&patch[2], &maxDirectPacket, 4);
-    patch[6] = 0x7F;
-    patch[7] = 0x51;
-    patch[8] = 0xEB;
-    patch[9] = 0x0D;
-    std::memset(&patch[10], 0x90, 13);
+    patch[0]  = 0x85; // test ebp, ebp (INetChannel* chan)
+    patch[1]  = 0xED;
+    patch[2]  = 0x75; // jne +0x0A (connected player -> MaxDirectPacketSize)
+    patch[3]  = 0x06;
+    patch[4]  = 0x3B; // cmp edi, esi (connectionless A2S/Master -> stock 1200B)
+    patch[5]  = 0xFE;
+    patch[6]  = 0x7F; // jg NET_SendLong (+0x59)
+    patch[7]  = 0x51;
+    patch[8]  = 0xEB; // jmp NET_SendTo (+0x17)
+    patch[9]  = 0x0D;
+    patch[10] = 0x81; // cmp edi, maxDirectPacket
+    patch[11] = 0xFF;
+    std::memcpy(&patch[12], &maxDirectPacket, 4);
+    patch[16] = 0x7F; // jg NET_SendLong (+0x59)
+    patch[17] = 0x47;
+    patch[18] = 0xEB; // jmp NET_SendTo (+0x17)
+    patch[19] = 0x03;
+    patch[20] = 0x90;
+    patch[21] = 0x90;
+    patch[22] = 0x90;
 
     DWORD oldProt = 0;
     if (!VirtualProtect(found, kNetPatchSize, PAGE_EXECUTE_READWRITE, &oldProt)) {
@@ -717,7 +735,7 @@ public:
     }
 
     const char* GetDescription() const {
-        return "SRCDS Per-Process Timer Unlock v1.4 (Zero-Driver, VSP002/003)";
+        return "SRCDS Per-Process Timer Unlock v1.4.1 (Zero-Driver, VSP002/003)";
     }
 
     void OnMapHook(const char* phase) {
