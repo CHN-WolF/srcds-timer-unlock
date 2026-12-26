@@ -7,7 +7,7 @@
 ![Engine](https://img.shields.io/badge/Source%20Engine-VSP002%20%2F%20VSP003-E34F26?style=flat-square)
 ![Driver](https://img.shields.io/badge/Kernel%20Driver-None-2E8B57?style=flat-square)
 
-A zero-driver, zero-BCD, zero-registry native Valve Server Plugin (`v1.4.1`, 32-bit Windows) for Source Engine SRCDS. It unlocks Windows 10/11 server FPS (`SV`) stuck at `64 / 512 / 667` strictly inside `srcds.exe`, and includes optional in-memory fixes for **Alien Swarm: Reactive Drop (ASRD)**: 100-tick unsplit direct-UDP transmission and a SourceMod `sdkhooks` cross-heap crash fix. Pair with [`配置srcds免电源节流.bat`](../配置srcds免电源节流.bat) to stop Windows from throttling minimized server consoles.
+A zero-driver, zero-BCD, zero-registry native Valve Server Plugin (`v1.5`, 32-bit Windows) for Source Engine SRCDS. It unlocks Windows 10/11 server FPS (`SV`) stuck at `64 / 512 / 667` strictly inside `srcds.exe`, and includes optional in-memory fixes for **Alien Swarm: Reactive Drop (ASRD)**: 100-tick unsplit direct-UDP transmission, a SourceMod `sdkhooks` cross-heap crash fix, and a mapchange `CUtlRBTree overflow!` crash fix. Pair with [`配置srcds免电源节流.bat`](../配置srcds免电源节流.bat) to stop Windows from throttling minimized server consoles.
 
 ---
 
@@ -18,6 +18,7 @@ A zero-driver, zero-BCD, zero-registry native Valve Server Plugin (`v1.4.1`, 32-
 - **Dual VSP Interface Compatibility**: One binary exports both `ISERVERPLUGINCALLBACKS002` (L4D1 / L4D2 / OrangeBox / Source 2013) and `ISERVERPLUGINCALLBACKS003` (ASRD / Portal 2 / CS:GO); works standalone or alongside Metamod/SourceMod.
 - **Optional ASRD Unsplit Direct-UDP Patch (`MaxDirectPacketSize`, off by default)**: Signature-scanned in-memory override of `NET_SendPacket` that **applies strictly to connected player channels (`INetChannel* != NULL`) while keeping connectionless `A2S_INFO` / `A2S_RULES` / Steam Master queries at stock `1200 B` `-2` splitting** (never modifies `engine.dll` on disk, zero client edits, VAC-safe, restored on unload), eliminating both server split-packet queue `choke` and the stock client 1-chunk-per-render-frame bug.
 - **Optional ASRD `sdkhooks` Cross-Heap Crash Fix (`FixSdkHooksEntityListeners`, off by default)**: Automatically detects stock `server.dll` or proxied `_server_asrd.dll` (e.g. Sim100) and pre-allocates/migrates `gEntList.m_entityListeners` into `tier0.dll`'s Small Block Heap (512 slots), eliminating the `0xC0000005` `tier0!Realloc` crash triggered by `sdkhooks.ext.2.swarm.dll` on the 9th `IEntityListener` (e.g. placing Laser Mines).
+- **Optional ASRD Mapchange `CUtlRBTree overflow!` Fix (`FixPackedEntityPoolClear`, off by default)**: Hooks the sole call to `CClassMemoryPool<PackedEntity>::Clear()` inside `CFrameSnapshotManager::LevelChanged()` in `engine.dll`, bypassing the 16-bit `CUtlRBTree` (`65,534` cap) with an O(blobs) direct clear when `m_BlocksAllocated == 0` and a 32-bit sorted-array sweep otherwise (restored cleanly on unload).
 - **Zero External Runtime Dependencies**: Statically linked against `KERNEL32` / `ADVAPI32` only; ships with full C++ sources and the `SleepTest.exe` timer accuracy utility.
 
 ---
@@ -69,7 +70,7 @@ srcds-timer-unlock/
 ├── 程序/
 │   └── SleepTest.exe                             # Sleep(1) timer accuracy self-test (x86)
 └── src/                                          # Full C++ sources & build script
-    ├── srcds_timer_unlock.cpp                    # VSP002/003 plugin source (v1.4.1)
+    ├── srcds_timer_unlock.cpp                    # VSP002/003 plugin source (v1.5)
     ├── SleepTest.cpp                             # Self-test utility source
     └── build.bat                                 # One-click MSVC x86 build script
 ```

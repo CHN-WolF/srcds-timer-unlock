@@ -7,7 +7,7 @@
 ![Engine](https://img.shields.io/badge/Source%20Engine-VSP002%20%2F%20VSP003-E34F26?style=flat-square)
 ![Driver](https://img.shields.io/badge/Kernel%20Driver-None-2E8B57?style=flat-square)
 
-零内核驱动、零 BCD 修改、零注册表修改的 Windows 32 位起源引擎 SRCDS 原生服务端插件（VSP `v1.4.1`）。专治 Windows 10/11 开服 `SV` 被锁在 `64 / 512 / 667` 的问题，并内置《异形丛生：虫启天降》（ASRD）100 tick 大尸潮解除分包补丁与 SourceMod `sdkhooks` 跨堆崩溃修复；后台最小化掉精度可配合根目录的 [`配置srcds免电源节流.bat`](../配置srcds免电源节流.bat) 一键放行。
+零内核驱动、零 BCD 修改、零注册表修改的 Windows 32 位起源引擎 SRCDS 原生服务端插件（VSP `v1.5`）。专治 Windows 10/11 开服 `SV` 被锁在 `64 / 512 / 667` 的问题，并内置《异形丛生：虫启天降》（ASRD）100 tick 大尸潮解除分包补丁、SourceMod `sdkhooks` 跨堆崩溃修复与切图 `CUtlRBTree overflow!` 溢出修复；后台最小化掉精度可配合根目录的 [`配置srcds免电源节流.bat`](../配置srcds免电源节流.bat) 一键放行。
 
 ---
 
@@ -18,6 +18,7 @@
 - **双接口兼容多款起源服务端**：同一份 DLL 同时导出 `ISERVERPLUGINCALLBACKS002`（L4D1 / L4D2 / OrangeBox / Source 2013）与 `ISERVERPLUGINCALLBACKS003`（ASRD / Portal 2 / CS:GO），无需 SourceMod 即可独立运行。
 - **ASRD 100 tick 大尸潮解除分包补丁（`MaxDirectPacketSize`，默认 `0` 关闭）**：纯内存特征码改写 `NET_SendPacket` 单包直发上限，**仅对已连接玩家通道（`INetChannel* != NULL`）生效，无连接 `A2S_INFO` / `A2S_RULES` / Steam 主服查询 100% 保持原版 `1200B` `-2` 分片**（不改 `engine.dll` 磁盘文件、不改客户端、VAC 完全安全、卸载自动还原），一刀绕开服务端分包队列 `choke` 与客户端每帧仅读 1 个分片的原版引擎 Bug。
 - **ASRD SourceMod `sdkhooks` 跨堆崩溃自愈（`FixSdkHooksEntityListeners`，默认 `0` 关闭）**：自动识别原版 `server.dll` 或 Sim100 代理下的 `_server_asrd.dll`，将 `gEntList.m_entityListeners` 预分配/迁移至 `tier0.dll` 正规小块堆（512 槽），根治安装 `sdkhooks.ext.2.swarm.dll` 后第 9 个监听器（如放置激光地雷）触发 `tier0.dll!Realloc` `0xC0000005` 闪退的问题。
+- **ASRD 切图 `CUtlRBTree overflow!` 溢出修复（`FixPackedEntityPoolClear`，默认 `0` 关闭）**：接管 `engine.dll` 中 `CFrameSnapshotManager::LevelChanged()` 对 `CClassMemoryPool<PackedEntity>::Clear()` 的调用，活跃块为 `0` 时直调 `CUtlMemoryPool::Clear()`、有残留时改用 32 位数组排序析构，彻底解除 100 tick 多人大尸潮下 `PackedEntity` 峰值超 `65,534` 导致切图必崩的原版引擎限制（卸载自动还原）。
 - **零运行库依赖**：全静态编译，仅依赖 Windows 原生 `KERNEL32` / `ADVAPI32`，附完整 C++ 源码与 `SleepTest.exe` 精度自检工具。
 
 ---
@@ -69,7 +70,7 @@ srcds-timer-unlock/
 ├── 程序/
 │   └── SleepTest.exe                             # Sleep(1) 时钟精度自检工具（x86）
 └── src/                                          # 完整 C++ 源码与编译脚本
-    ├── srcds_timer_unlock.cpp                    # VSP002/003 插件源码（v1.4.1）
+    ├── srcds_timer_unlock.cpp                    # VSP002/003 插件源码（v1.5）
     ├── SleepTest.cpp                             # 自检工具源码
     └── build.bat                                 # MSVC 一键编译脚本
 ```

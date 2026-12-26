@@ -17,7 +17,7 @@
   > L4D2 requires the `../left4dead2/addons/srcds_timer_unlock/srcds_timer_unlock` path in `.vdf`. Always use the `.vdf` from `presets\left4dead2\` rather than the ASRD preset.
 
 - **Alien Swarm: Reactive Drop (`VSP003`)**:
-  1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with `Sleep1TargetUs=0`, `MaxDirectPacketSize=60000`, and `FixSdkHooksEntityListeners=1`).
+  1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with `Sleep1TargetUs=0`, `MaxDirectPacketSize=60000`, `FixSdkHooksEntityListeners=1`, and `FixPackedEntityPoolClear=1`).
   2. Merge the network and AI CVars from `presets\reactivedrop\cfg\asrd_100tick_horde_sample.cfg` into `reactivedrop\cfg\server.cfg` (back up your original `server.cfg` first).
 
 - **Other 32-bit Source Engine Servers (L4D1 / Portal 2 / CS:GO / TF2 / CS:S)**:
@@ -45,6 +45,7 @@ Run `配置srcds免电源节流.bat` as Administrator:
 | `HighPriority` | `0` | `0` | `1` = raise `srcds.exe` to `HIGH_PRIORITY_CLASS`. **Keep `0` if you host and play on the same PC** so the server does not starve your game client |
 | `MaxDirectPacketSize` | `0` | `60000` | **ASRD-only in-memory patch** (bytes, `1200`–`65000`, `0` = off). See the 3 modes below |
 | `FixSdkHooksEntityListeners` | `0` | `1` | **ASRD-only SourceMod `sdkhooks` cross-heap crash fix** (`1` = on, `0` = off): pre-allocates/migrates `gEntList.m_entityListeners` into `tier0.dll` SBH (512 slots); supports both stock `server.dll` and proxied `_server_asrd.dll` |
+| `FixPackedEntityPoolClear` | `0` | `1` | **ASRD-only mapchange `CUtlRBTree overflow!` fix** (`1` = on, `0` = off): replaces `CClassMemoryPool<PackedEntity>::Clear()` inside `CFrameSnapshotManager::LevelChanged()`, lifting the 16-bit RBTree `65,534`-block limit |
 | `LogToConsole` | `1` | `1` | Print load/unload status to the SRCDS console via `tier0.dll` `Msg()` |
 | `LogToFile` | `1` | `1` | Write status log to `srcds_timer_unlock.log` in the plugin folder |
 
@@ -98,10 +99,10 @@ Verified via binary disassembly of ASRD's `engine.dll` (server and Steam client 
 ### 4.1 Verify Plugin & Patch Status
 
 - Run `plugin_print` in the SRCDS console and confirm:
-  `SRCDS Per-Process Timer Unlock v1.4.1 (Zero-Driver, VSP002/003)`
+  `SRCDS Per-Process Timer Unlock v1.5 (Zero-Driver, VSP002/003)`
 - Check `addons\srcds_timer_unlock\srcds_timer_unlock.log`:
-  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | FixEntityListeners=Off`
-  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000(Patched@0x...) | FixEntityListeners=OK(vec=0x...,cap=0->512,cnt=0)`
+  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | FixEntityListeners=Off | FixPackedEntityPool=Off`
+  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000(Patched@0x...) | FixEntityListeners=OK(vec=0x...,cap=0->512,cnt=0) | FixPackedEntityPool=OK(call@0x...,dtor=0x...,clear=0x...)`
 - Run `程序\SleepTest.exe` offline: Phase 1 should report ~`15.6 ms` (Windows default) and Phase 2 should drop to ~`1.0 ms` under `0.5 ms` timer resolution.
 
 ### 4.2 ASRD Server Crash When Placing Laser Mines With SourceMod `sdkhooks`
@@ -109,28 +110,33 @@ Verified via binary disassembly of ASRD's `engine.dll` (server and Steam client 
 - **Cause**: Upstream SourceMod's `sdkhooks.ext.2.swarm.dll` allocates `gEntList.m_entityListeners` (capacity `8`) using static CRT `malloc` (`KERNEL32!HeapAlloc`) instead of `tier0.dll!g_pMemAlloc`. When the 9th `IEntityListener` (e.g. a `CASW_Laser_Mine`) forces `server.dll`/`_server_asrd.dll` to grow the vector via `tier0!Realloc`, `dlrealloc` (`tier0.dll+0x18edc`) misinterprets the Windows LFH heap header as a `dlmalloc` chunk size and crashes with `0xC0000005`.
 - **Fix**: Enable `FixSdkHooksEntityListeners=1` in `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). Whether `sdkhooks` loads before or after `srcds_timer_unlock`, `m_entityListeners` is safely placed in a 512-slot `tier0.dll` Small Block Heap buffer.
 
-### 4.2 ASRD Client Crash During Extreme Hordes (`net_graph 4 / 5` Bug)
+### 4.3 ASRD Mapchange Crash on 100-Tick Horde Servers (`CUtlRBTree overflow!`)
+
+- **Cause**: Stock `engine.dll` `CClassMemoryPool<PackedEntity>::Clear()` (`public/tier1/mempool.h`) inserts every block on `m_pHeadOfFreeList` into a temporary 16-bit `CUtlRBTree<void*, unsigned short>` (hard cap `65,534`) during `CFrameSnapshotManager::LevelChanged()`, even when `m_BlocksAllocated == 0`. Whenever peak `PackedEntity` allocations exceed `65,534` on a 100-tick multi-player horde map, the next mapchange crashes with `Sys_Error: CUtlRBTree overflow!` (`sm-stringpool-fix` only targets `server.dll`'s entity string pool and does not prevent this crash).
+- **Fix**: Enable `FixPackedEntityPoolClear=1` in `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). It calls `CUtlMemoryPool::Clear()` directly when `m_BlocksAllocated == 0` and falls back to a 32-bit sorted-array sweep otherwise, logging `FixPackedEntityPool prevented CUtlRBTree overflow!` whenever a `>= 65,534`-slot pool is cleared safely.
+
+### 4.4 ASRD Client Crash During Extreme Hordes (`net_graph 4 / 5` Bug)
 
 - **Cause**: Unrelated to networking—this is a stock bug in ASRD's `client.dll` (`CNetGraphPanel::DrawLineSegments` in `vgui_netgraphpanel.cpp`, `client.dll+0x633b07`). `net_graph 4/5` renders up to 11 colored sub-bars per tick; at full `100/s` with zero loss during mega hordes, line count exceeds `5000`, the second dynamic vertex-buffer lock fails and returns `NULL`, crashing on a write to `0x00000018`.
 - **Workaround**: Use **`net_graph 1`** (all numeric stats + higher client FPS) or `net_graph 0` / `2` instead of `4` / `5`.
 
-### 4.3 Plugin Missing From `plugin_print`
+### 4.5 Plugin Missing From `plugin_print`
 
 1. Verify `.vdf` is placed directly inside `<game>\addons\` (not inside `addons\srcds_timer_unlock\`).
 2. Verify the `.vdf` file path matches the game (`../left4dead2/addons/...` for L4D2; `addons/srcds_timer_unlock/...` for ASRD).
 3. Search console output for `Failed to load plugin`.
 
-### 4.4 `SV` Still Stuck at 64 or ~667
+### 4.6 `SV` Still Stuck at 64 or ~667
 
 - Make sure `fps_max` isn't capped (`fps_max 0` or `999`; also set `rd_override_fps_max 999` on ASRD).
 - Drops to `64` when minimized: run `配置srcds免电源节流.bat` as Administrator and choose `1`.
 - Plateaus around `~667` under load: set `Sleep1TargetUs=0` in `srcds_timer_unlock.ini`.
 
-### 4.5 Isolated External Players Report Loss Under Mega Hordes
+### 4.7 Isolated External Players Report Loss Under Mega Hordes
 
 Some restrictive campus networks or carrier-grade NATs block raw IPv4 fragments exceeding MTU. Lower `MaxDirectPacketSize` from `60000` to `1440` (or `0`) in `srcds_timer_unlock.ini` and restart the server.
 
-### 4.6 Uninstall
+### 4.8 Uninstall
 
 1. Delete `<game>\addons\srcds_timer_unlock.vdf` and `<game>\addons\srcds_timer_unlock\`.
 2. If you applied power-throttling exemption, run `配置srcds免电源节流.bat` as Administrator and choose `2`.

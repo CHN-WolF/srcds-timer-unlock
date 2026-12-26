@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <tlhelp32.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
@@ -576,6 +577,281 @@ static bool FixAsrdEntityListeners(char* statusBuf, size_t statusBufSize) {
 }
 
 // ---------------------------------------------------------------------------
+// Optional ASRD PackedEntity Pool Clear Fix (engine.dll CUtlRBTree overflow!)
+// Stock Source Engine CClassMemoryPool<PackedEntity>::Clear() builds a temporary
+// 16-bit CUtlRBTree<void*, unsigned short> (max 65,534 nodes) of every block in
+// m_pHeadOfFreeList without even checking m_BlocksAllocated == 0. On 100-tick
+// 16-slot horde servers, peak PackedEntity allocations exceed 65,534, making
+// the next mapchange (CFrameSnapshotManager::LevelChanged) 100% crash with
+// "CUtlRBTree overflow!".
+// Replacing the sole call site inside CFrameSnapshotManager::LevelChanged:
+//   - Fast path (m_BlocksAllocated <= 0): calls CUtlMemoryPool::Clear() directly.
+//   - General path (m_BlocksAllocated > 0): uses a 32-bit HeapAlloc array +
+//     std::sort + std::binary_search (no 65,534 cap) to destroy live objects
+//     and then calls CUtlMemoryPool::Clear().
+// Restored cleanly on Unload() / DLL_PROCESS_DETACH.
+// ---------------------------------------------------------------------------
+struct CUtlMemoryPoolBlobRaw {
+    CUtlMemoryPoolBlobRaw* m_pPrev;    // +0x00
+    CUtlMemoryPoolBlobRaw* m_pNext;    // +0x04
+    int                    m_NumBytes; // +0x08
+    uint8_t                m_Data[1];  // +0x0C
+};
+
+struct CUtlMemoryPoolRaw {
+    int                    m_BlockSize;       // +0x00
+    int                    m_BlocksPerBlob;   // +0x04
+    int                    m_GrowMode;        // +0x08
+    void*                  m_pHeadOfFreeList; // +0x0C
+    int                    m_BlocksAllocated; // +0x10
+    int                    m_PeakAlloc;       // +0x14
+    uint16_t               m_nAlignment;      // +0x18
+    uint16_t               m_NumBlobs;        // +0x1A
+    const char*            m_pszAllocOwner;   // +0x1C
+    CUtlMemoryPoolBlobRaw* m_BlobHeadPrev;    // +0x20
+    CUtlMemoryPoolBlobRaw* m_BlobHeadNext;    // +0x24
+};
+
+typedef void(__thiscall* EngineThiscallVoidFn)(void* pThis);
+
+static uint8_t* g_poolClearCallSite = nullptr;
+static int32_t g_poolClearOrigRel32 = 0;
+static bool g_poolClearPatched = false;
+static EngineThiscallVoidFn g_packedEntityDtor = nullptr;
+static EngineThiscallVoidFn g_memPoolClear = nullptr;
+static volatile LONG g_poolClearCalls = 0;
+static volatile LONG g_poolClearPrevented = 0;
+
+static void LogPoolOverflowPrevented(size_t totalSlots, int liveBlocks, int peakAlloc);
+
+static void __fastcall SafeClearPackedEntitiesPool(void* pPool) {
+    auto* pool = reinterpret_cast<CUtlMemoryPoolRaw*>(pPool);
+    if (!pool || !g_memPoolClear) return;
+
+    InterlockedIncrement(&g_poolClearCalls);
+
+    const int liveBlocks = pool->m_BlocksAllocated;
+    const int blockSize = pool->m_BlockSize;
+    const int peakAlloc = pool->m_PeakAlloc;
+
+    size_t totalSlots = 0;
+    auto* head = reinterpret_cast<CUtlMemoryPoolBlobRaw*>(&pool->m_BlobHeadPrev);
+    if (blockSize >= 4) {
+        for (CUtlMemoryPoolBlobRaw* b = pool->m_BlobHeadNext; b && b != head; b = b->m_pNext) {
+            if (b->m_NumBytes > 0) {
+                totalSlots += static_cast<size_t>(b->m_NumBytes / blockSize);
+            }
+        }
+    }
+
+    if (totalSlots >= 65534) {
+        InterlockedIncrement(&g_poolClearPrevented);
+        LogPoolOverflowPrevented(totalSlots, liveBlocks, peakAlloc);
+    }
+
+    // Fast path: 0 live PackedEntity objects on mapchange -> skip free-list scan completely.
+    if (liveBlocks <= 0) {
+        g_memPoolClear(pool);
+        return;
+    }
+
+    // General path: live objects still exist -> destroy every block not on m_pHeadOfFreeList
+    // using a 32-bit sorted pointer array (zero 65,534 uint16 limit).
+    if (blockSize >= 4 && totalSlots > 0 && g_packedEntityDtor) {
+        HANDLE hHeap = GetProcessHeap();
+        void** freeArr = hHeap
+            ? static_cast<void**>(HeapAlloc(hHeap, 0, (totalSlots + 1) * sizeof(void*)))
+            : nullptr;
+        if (freeArr) {
+            size_t freeCount = 0;
+            void* p = pool->m_pHeadOfFreeList;
+            while (p && freeCount < totalSlots) {
+                freeArr[freeCount++] = p;
+                p = *reinterpret_cast<void**>(p);
+            }
+            if (freeCount > 1) {
+                std::sort(freeArr, freeArr + freeCount);
+            }
+
+            uintptr_t align = pool->m_nAlignment ? static_cast<uintptr_t>(pool->m_nAlignment) : 1u;
+            for (CUtlMemoryPoolBlobRaw* b = pool->m_BlobHeadNext; b && b != head; b = b->m_pNext) {
+                if (b->m_NumBytes < blockSize) continue;
+                uintptr_t dataStart = (reinterpret_cast<uintptr_t>(b) + 0x0B + align) & ~(align - 1u);
+                uintptr_t dataEnd = dataStart + static_cast<uintptr_t>(b->m_NumBytes);
+                for (uintptr_t cur = dataStart; cur + static_cast<uintptr_t>(blockSize) <= dataEnd; cur += static_cast<uintptr_t>(blockSize)) {
+                    void* elem = reinterpret_cast<void*>(cur);
+                    if (!std::binary_search(freeArr, freeArr + freeCount, elem)) {
+                        g_packedEntityDtor(elem);
+                    }
+                }
+            }
+
+            HeapFree(hHeap, 0, freeArr);
+        }
+    }
+
+    g_memPoolClear(pool);
+}
+
+static bool InstallPackedEntityPoolFix(char* statusBuf, size_t statusBufSize) {
+    if (g_poolClearPatched) {
+        if (statusBuf && statusBufSize) {
+            std::snprintf(statusBuf, statusBufSize, "AlreadyOK(call@0x%08lX)",
+                static_cast<unsigned long>(reinterpret_cast<uintptr_t>(g_poolClearCallSite)));
+        }
+        return true;
+    }
+
+    HMODULE hEngine = GetModuleHandleA("engine.dll");
+    if (!hEngine) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "NoEngine");
+        return false;
+    }
+
+    auto base = reinterpret_cast<uint8_t*>(hEngine);
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    uintptr_t imgStart = reinterpret_cast<uintptr_t>(base);
+    uintptr_t imgEnd = imgStart + nt->OptionalHeader.SizeOfImage;
+
+    // Signature for CFrameSnapshotManager::LevelChanged() in ASRD engine.dll (53 bytes):
+    //   56 8B F1 8D 4E 58 E8 ?? ?? ?? ??
+    //   8D 4E 28 E8 ?? ?? ?? ??
+    //   68 00 20 00 00 C7 86 94 00 00 00 00 00 00 00 6A 00 81 C6 9C 00 00 00 56 E8 ?? ?? ?? ??
+    //   83 C4 0C 5E C3
+    static const uint8_t kSig0[7] = { 0x56, 0x8B, 0xF1, 0x8D, 0x4E, 0x58, 0xE8 };
+    static const uint8_t kSig1[4] = { 0x8D, 0x4E, 0x28, 0xE8 };
+    static const uint8_t kSig2[25] = {
+        0x68, 0x00, 0x20, 0x00, 0x00,
+        0xC7, 0x86, 0x94, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x6A, 0x00,
+        0x81, 0xC6, 0x9C, 0x00, 0x00, 0x00,
+        0x56, 0xE8
+    };
+    static const uint8_t kSig3[5] = { 0x83, 0xC4, 0x0C, 0x5E, 0xC3 };
+
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    uint8_t* levelChanged = nullptr;
+    int matchCount = 0;
+
+    for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s, ++sec) {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        size_t sz = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (sz < 53) continue;
+        uint8_t* start = base + sec->VirtualAddress;
+        size_t limit = sz - 53;
+        for (size_t i = 0; i <= limit; ++i) {
+            if (start[i] == 0x56 &&
+                std::memcmp(start + i, kSig0, sizeof(kSig0)) == 0 &&
+                std::memcmp(start + i + 11, kSig1, sizeof(kSig1)) == 0 &&
+                std::memcmp(start + i + 19, kSig2, sizeof(kSig2)) == 0 &&
+                std::memcmp(start + i + 48, kSig3, sizeof(kSig3)) == 0) {
+                levelChanged = start + i;
+                ++matchCount;
+            }
+        }
+    }
+
+    if (matchCount != 1 || !levelChanged) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "SigNotFound");
+        return false;
+    }
+
+    uint8_t* callSite = levelChanged + 14; // E8 <rel32> -> CClassMemoryPool<PackedEntity>::Clear
+    int32_t origRel = 0;
+    std::memcpy(&origRel, callSite + 1, 4);
+    uintptr_t origClearAddr = reinterpret_cast<uintptr_t>(callSite + 5) + static_cast<intptr_t>(origRel);
+    if (origClearAddr < imgStart || origClearAddr + 0x180 > imgEnd) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "BadTarget");
+        return false;
+    }
+
+    // Extract PackedEntity::~PackedEntity and CUtlMemoryPool::Clear dynamically from origClearAddr
+    auto* fn = reinterpret_cast<const uint8_t*>(origClearAddr);
+    static const uint8_t kDtorPre[9] = { 0x66, 0x3D, 0xFF, 0xFF, 0x75, 0x07, 0x8B, 0xCE, 0xE8 };
+    static const uint8_t kDtorPost[3] = { 0x83, 0xC6, 0x34 }; // add esi, 0x34
+
+    uintptr_t dtorAddr = 0;
+    uintptr_t memClearAddr = 0;
+    size_t dtorOffset = 0;
+
+    for (size_t i = 0; i + 16 < 0x170; ++i) {
+        if (fn[i] == 0x66 &&
+            std::memcmp(fn + i, kDtorPre, sizeof(kDtorPre)) == 0 &&
+            std::memcmp(fn + i + 13, kDtorPost, sizeof(kDtorPost)) == 0) {
+            int32_t rel = 0;
+            std::memcpy(&rel, fn + i + 9, 4);
+            dtorAddr = reinterpret_cast<uintptr_t>(fn + i + 13) + static_cast<intptr_t>(rel);
+            dtorOffset = i + 16;
+            break;
+        }
+    }
+
+    if (dtorAddr >= imgStart && dtorAddr < imgEnd && dtorOffset > 0) {
+        for (size_t i = dtorOffset; i + 7 < 0x180; ++i) {
+            if (fn[i] == 0x33 && fn[i + 1] == 0xED && fn[i + 2] == 0xE8) {
+                int32_t rel = 0;
+                std::memcpy(&rel, fn + i + 3, 4);
+                memClearAddr = reinterpret_cast<uintptr_t>(fn + i + 7) + static_cast<intptr_t>(rel);
+                break;
+            }
+        }
+    }
+
+    if (dtorAddr < imgStart || dtorAddr >= imgEnd || memClearAddr < imgStart || memClearAddr >= imgEnd) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "SubSigNotFound");
+        return false;
+    }
+
+    g_packedEntityDtor = reinterpret_cast<EngineThiscallVoidFn>(dtorAddr);
+    g_memPoolClear = reinterpret_cast<EngineThiscallVoidFn>(memClearAddr);
+
+    int32_t newRel = static_cast<int32_t>(
+        reinterpret_cast<intptr_t>(&SafeClearPackedEntitiesPool) -
+        reinterpret_cast<intptr_t>(callSite + 5));
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(callSite + 1, 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "ProtectFailed");
+        return false;
+    }
+    std::memcpy(callSite + 1, &newRel, 4);
+    DWORD dummy = 0;
+    VirtualProtect(callSite + 1, 4, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), callSite, 5);
+
+    g_poolClearCallSite = callSite;
+    g_poolClearOrigRel32 = origRel;
+    g_poolClearPatched = true;
+
+    if (statusBuf && statusBufSize) {
+        std::snprintf(statusBuf, statusBufSize, "OK(call@0x%08lX,dtor=0x%08lX,clear=0x%08lX)",
+            static_cast<unsigned long>(reinterpret_cast<uintptr_t>(callSite)),
+            static_cast<unsigned long>(dtorAddr),
+            static_cast<unsigned long>(memClearAddr));
+    }
+    return true;
+}
+
+static void RemovePackedEntityPoolFix() {
+    if (!g_poolClearPatched || !g_poolClearCallSite) return;
+    DWORD oldProt = 0;
+    if (VirtualProtect(g_poolClearCallSite + 1, 4, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        std::memcpy(g_poolClearCallSite + 1, &g_poolClearOrigRel32, 4);
+        DWORD dummy = 0;
+        VirtualProtect(g_poolClearCallSite + 1, 4, oldProt, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), g_poolClearCallSite, 5);
+    }
+    g_poolClearPatched = false;
+    g_poolClearCallSite = nullptr;
+    g_packedEntityDtor = nullptr;
+    g_memPoolClear = nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // Shared Core Implementation (used by both VSP 002 and VSP 003 shims)
 // ---------------------------------------------------------------------------
 class CTimerUnlockCore {
@@ -594,6 +870,7 @@ public:
         , m_hookedModules(0)
         , m_maxDirectPacketSize(0)
         , m_fixEntityListeners(0)
+        , m_fixPackedEntityPool(0)
         , m_logToConsole(1)
         , m_logToFile(1)
         , m_active(0)
@@ -679,11 +956,18 @@ public:
             std::snprintf(entFixStatus, sizeof(entFixStatus), "Off");
         }
 
-        char msg[896];
+        char poolFixStatus[160];
+        if (m_fixPackedEntityPool != 0) {
+            InstallPackedEntityPoolFix(poolFixStatus, sizeof(poolFixStatus));
+        } else {
+            std::snprintf(poolFixStatus, sizeof(poolFixStatus), "Off");
+        }
+
+        char msg[1024];
         if (stSet >= 0) {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | FixEntityListeners=%s\n",
+                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | FixEntityListeners=%s | FixPackedEntityPool=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 GetCurrentProcessId(),
                 desired / 10000.0,
@@ -697,18 +981,20 @@ public:
                 g_sleep1TargetUs,
                 m_hookedModules,
                 netPatchStatus,
-                entFixStatus);
+                entFixStatus,
+                poolFixStatus);
         } else {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | FixEntityListeners=%s\n",
+                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | FixEntityListeners=%s | FixPackedEntityPool=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 static_cast<unsigned long>(stSet),
                 m_highResSleep1 ? "On" : "Off",
                 g_sleep1TargetUs,
                 m_hookedModules,
                 netPatchStatus,
-                entFixStatus);
+                entFixStatus,
+                poolFixStatus);
         }
 
         LogMessage(msg, true);
@@ -716,6 +1002,7 @@ public:
     }
 
     void Unload() {
+        RemovePackedEntityPoolFix();
         RemoveNetDirectPatch();
         RemoveSleepHooks();
         ReleaseTimer("Unload");
@@ -735,7 +1022,11 @@ public:
     }
 
     const char* GetDescription() const {
-        return "SRCDS Per-Process Timer Unlock v1.4.1 (Zero-Driver, VSP002/003)";
+        return "SRCDS Per-Process Timer Unlock v1.5 (Zero-Driver, VSP002/003)";
+    }
+
+    void LogExternal(const char* text) {
+        LogMessage(text, false);
     }
 
     void OnMapHook(const char* phase) {
@@ -820,6 +1111,7 @@ private:
         m_sleep1TargetUs = static_cast<LONG>(GetPrivateProfileIntA("TimerUnlock", "Sleep1TargetUs", 500, m_iniPath));
         m_maxDirectPacketSize = GetPrivateProfileIntA("TimerUnlock", "MaxDirectPacketSize", 0, m_iniPath);
         m_fixEntityListeners = GetPrivateProfileIntA("TimerUnlock", "FixSdkHooksEntityListeners", 0, m_iniPath);
+        m_fixPackedEntityPool = GetPrivateProfileIntA("TimerUnlock", "FixPackedEntityPoolClear", 0, m_iniPath);
         m_logToConsole = GetPrivateProfileIntA("TimerUnlock", "LogToConsole", 1, m_iniPath);
         m_logToFile = GetPrivateProfileIntA("TimerUnlock", "LogToFile", 1, m_iniPath);
     }
@@ -903,6 +1195,7 @@ private:
     int m_hookedModules;
     UINT m_maxDirectPacketSize;
     int m_fixEntityListeners;
+    int m_fixPackedEntityPool;
     int m_logToConsole;
     int m_logToFile;
     volatile LONG m_active;
@@ -913,6 +1206,17 @@ private:
 };
 
 static CTimerUnlockCore g_Core;
+
+static void LogPoolOverflowPrevented(size_t totalSlots, int liveBlocks, int peakAlloc) {
+    char msg[256];
+    std::snprintf(msg, sizeof(msg),
+        "[srcds_timer_unlock] FixPackedEntityPool prevented CUtlRBTree overflow! (slots=%lu, live=%d, peak=%d, prevented=%ld)\n",
+        static_cast<unsigned long>(totalSlots),
+        liveBlocks,
+        peakAlloc,
+        g_poolClearPrevented);
+    g_Core.LogExternal(msg);
+}
 
 // ---------------------------------------------------------------------------
 // VSP 002 Adapter (L4D1 / L4D2 / OrangeBox / Source 2013)
@@ -993,6 +1297,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         CleanupThreadWaitableTimer();
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         if (lpReserved == nullptr) {
+            RemovePackedEntityPoolFix();
             RemoveNetDirectPatch();
             RemoveSleepHooks();
             g_Core.ReleaseTimer("DLL_PROCESS_DETACH");
