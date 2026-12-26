@@ -43,7 +43,7 @@ A zero-driver, zero-BCD, zero-registry native Valve Server Plugin (`v1.5`, 32-bi
 2. **(Recommended) Disable background throttling**: Run [`配置srcds免电源节流.bat`](../配置srcds免电源节流.bat) as Administrator, choose `1`, and drop in `srcds.exe` or your server root directory.
 3. **Start & verify**: Launch `srcds.exe` and run `plugin_print` in console (or check `addons/srcds_timer_unlock/srcds_timer_unlock.log`) for `Loaded OK`.
 
-For full configuration tables, ASRD split-packet root-cause analysis & benchmarks, the `net_graph 5` client crash workaround, and troubleshooting, see the **[User Guide](USER_GUIDE.md)**.
+For full configuration tables, ASRD split-packet root-cause analysis & benchmarks, the `mat_queue_mode 2` + `net_graph` client crash workaround, and troubleshooting, see the **[User Guide](USER_GUIDE.md)**.
 
 ---
 

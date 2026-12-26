@@ -43,7 +43,7 @@
 2. **（推荐）防后台节流**：以管理员身份运行根目录的 [`配置srcds免电源节流.bat`](../配置srcds免电源节流.bat)，选 `1` 并拖入 `srcds.exe` 或开服根目录。
 3. **启动并核验**：正常启动 `srcds.exe`，在控制台输入 `plugin_print` 或查看 `addons/srcds_timer_unlock/srcds_timer_unlock.log` 确认 `Loaded OK`。
 
-完整参数说明、ASRD 解除分包原理与实测数据、客户端 `net_graph 5` 闪退规避及故障排查，请阅读 **[使用教程](使用教程.md)**。
+完整参数说明、ASRD 解除分包原理与实测数据、客户端多线程（`mat_queue_mode 2`）+ `net_graph` 闪退规避及故障排查，请阅读 **[使用教程](使用教程.md)**。
 
 ---
 
