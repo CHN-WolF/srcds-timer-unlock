@@ -6,6 +6,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
@@ -386,6 +387,177 @@ static void RemoveNetDirectPatch() {
 }
 
 // ---------------------------------------------------------------------------
+// Optional ASRD SDKHooks Cross-Heap Fix (gEntList.m_entityListeners)
+// SourceMod's sdkhooks.ext.2.swarm.dll allocates m_entityListeners via CRT
+// HeapAlloc (capacity 8) instead of tier0.dll!g_pMemAlloc. When the 9th
+// IEntityListener (e.g. CASW_Laser_Mine) triggers _server_asrd.dll's
+// tier0!Realloc, dlrealloc reads the Windows LFH header and crashes (0xC0000005).
+// Migrating / pre-allocating m_entityListeners with 512 slots (2048B, fits
+// inside tier0 SBH) eliminates the cross-heap Realloc/Free crash completely.
+// Supports both stock server.dll and proxy setups (_server_asrd.dll).
+// ---------------------------------------------------------------------------
+class IMemAllocMinimal {
+public:
+    virtual void* AllocDebug(size_t nSize, const char* pFileName, int nLine) = 0; // +0x00
+    virtual void* Alloc(size_t nSize) = 0;                                         // +0x04
+};
+
+struct UtlVectorRaw {
+    void** m_pMemory;          // +0x00
+    int    m_nAllocationCount; // +0x04
+    int    m_nGrowSize;        // +0x08
+    int    m_Size;             // +0x0C
+    void** m_pElements;        // +0x10
+};
+
+static UtlVectorRaw* g_entListenersVec = nullptr;
+static bool g_entListenersMigrated = false;
+
+static UtlVectorRaw* FindAsrdEntityListenersVec() {
+    if (g_entListenersVec) return g_entListenersVec;
+
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (hSnap == INVALID_HANDLE_VALUE) return nullptr;
+
+    MODULEENTRY32W me = {};
+    me.dwSize = sizeof(me);
+
+    static const uint8_t kHead2[10] = {
+        0x33, 0xC0, 0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56, 0x8B, 0x35
+    };
+    static const uint8_t kMid[20] = {
+        0x85, 0xC9, 0x7E, 0x16, 0x39, 0x1C, 0x86, 0x74, 0x09,
+        0x3E, 0x3E, 0x40, 0x3B, 0xC1, 0x7C, 0xF4, 0xEB, 0x08, 0x85, 0xC0
+    };
+
+    UtlVectorRaw* foundVec = nullptr;
+    int matchCount = 0;
+
+    if (Module32FirstW(hSnap, &me)) {
+        do {
+            if (_wcsicmp(me.szModule, L"server.dll") != 0 &&
+                _wcsicmp(me.szModule, L"_server_asrd.dll") != 0) {
+                continue;
+            }
+            // Skip tiny proxy/Metamod server.dll modules (< 4 MB)
+            if (me.modBaseSize < 4 * 1024 * 1024) {
+                continue;
+            }
+            auto base = reinterpret_cast<uint8_t*>(me.modBaseAddr);
+            auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+            if (dos->e_magic != IMAGE_DOS_SIGNATURE) continue;
+            auto nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+            if (nt->Signature != IMAGE_NT_SIGNATURE) continue;
+
+            uintptr_t imgStart = reinterpret_cast<uintptr_t>(base);
+            uintptr_t imgEnd = imgStart + nt->OptionalHeader.SizeOfImage;
+            auto sec = IMAGE_FIRST_SECTION(nt);
+
+            for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s, ++sec) {
+                if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+                size_t sz = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+                if (sz < 0x34) continue;
+                uint8_t* start = base + sec->VirtualAddress;
+                size_t limit = sz - 0x34;
+                for (size_t i = 0; i <= limit; ++i) {
+                    if (start[i] == 0x8B && start[i + 1] == 0x0D &&
+                        std::memcmp(start + i + 6, kHead2, sizeof(kHead2)) == 0 &&
+                        std::memcmp(start + i + 20, kMid, sizeof(kMid)) == 0 &&
+                        start[i + 46] == 0x8B && start[i + 47] == 0x15) {
+                        uint32_t addrSize = 0, addrMem = 0, addrAlloc = 0;
+                        std::memcpy(&addrSize, start + i + 2, 4);
+                        std::memcpy(&addrMem, start + i + 16, 4);
+                        std::memcpy(&addrAlloc, start + i + 48, 4);
+                        if (addrAlloc == addrMem + 4 &&
+                            addrSize == addrMem + 12 &&
+                            addrMem >= imgStart && addrMem + sizeof(UtlVectorRaw) <= imgEnd) {
+                            foundVec = reinterpret_cast<UtlVectorRaw*>(static_cast<uintptr_t>(addrMem));
+                            ++matchCount;
+                        }
+                    }
+                }
+            }
+        } while (Module32NextW(hSnap, &me));
+    }
+
+    CloseHandle(hSnap);
+    if (matchCount == 1 && foundVec) {
+        g_entListenersVec = foundVec;
+        return foundVec;
+    }
+    return nullptr;
+}
+
+static bool FixAsrdEntityListeners(char* statusBuf, size_t statusBufSize) {
+    constexpr int kTargetCap = 512; // 512 * 4 = 2048 bytes (fits inside tier0 Small Block Heap)
+    UtlVectorRaw* vec = FindAsrdEntityListenersVec();
+    if (!vec) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "SigNotFound");
+        return false;
+    }
+    if (g_entListenersMigrated && vec->m_nAllocationCount >= kTargetCap) {
+        if (statusBuf && statusBufSize) {
+            std::snprintf(statusBuf, statusBufSize, "AlreadyOK(0x%08lX,cap=%d,cnt=%d)",
+                static_cast<unsigned long>(reinterpret_cast<uintptr_t>(vec)),
+                vec->m_nAllocationCount, vec->m_Size);
+        }
+        return true;
+    }
+    if (vec->m_nGrowSize < 0 || vec->m_Size < 0 ||
+        vec->m_nAllocationCount < 0 || vec->m_Size > vec->m_nAllocationCount ||
+        vec->m_nAllocationCount > 65536) {
+        if (statusBuf && statusBufSize) {
+            std::snprintf(statusBuf, statusBufSize, "UnsafeState(cap=%d,cnt=%d,grow=%d)",
+                vec->m_nAllocationCount, vec->m_Size, vec->m_nGrowSize);
+        }
+        return false;
+    }
+
+    HMODULE hTier0 = GetModuleHandleA("tier0.dll");
+    if (!hTier0) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "NoTier0");
+        return false;
+    }
+    auto ppMemAlloc = reinterpret_cast<IMemAllocMinimal**>(GetProcAddress(hTier0, "g_pMemAlloc"));
+    if (!ppMemAlloc || !*ppMemAlloc) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "NoMemAlloc");
+        return false;
+    }
+
+    int newCap = (vec->m_nAllocationCount >= kTargetCap) ? (vec->m_nAllocationCount * 2) : kTargetCap;
+    void** newBuf = static_cast<void**>((*ppMemAlloc)->Alloc(static_cast<size_t>(newCap) * sizeof(void*)));
+    if (!newBuf) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "AllocFailed");
+        return false;
+    }
+    std::memset(newBuf, 0, static_cast<size_t>(newCap) * sizeof(void*));
+
+    void** oldBuf = vec->m_pMemory;
+    int oldCap = vec->m_nAllocationCount;
+    int curCount = vec->m_Size;
+    if (oldBuf && curCount > 0) {
+        std::memcpy(newBuf, oldBuf, static_cast<size_t>(curCount) * sizeof(void*));
+    }
+
+    // Replace vector storage with genuine tier0 heap block.
+    // Intentionally do not free oldBuf: if allocated by sdkhooks' CRT HeapAlloc,
+    // passing it to tier0!Free would crash (at most ~32B leaked once per process).
+    vec->m_pMemory = newBuf;
+    vec->m_nAllocationCount = newCap;
+    vec->m_pElements = newBuf;
+    g_entListenersMigrated = true;
+
+    if (statusBuf && statusBufSize) {
+        std::snprintf(statusBuf, statusBufSize, "OK(vec=0x%08lX,old=0x%08lX,new=0x%08lX,cap=%d->%d,cnt=%d)",
+            static_cast<unsigned long>(reinterpret_cast<uintptr_t>(vec)),
+            static_cast<unsigned long>(reinterpret_cast<uintptr_t>(oldBuf)),
+            static_cast<unsigned long>(reinterpret_cast<uintptr_t>(newBuf)),
+            oldCap, newCap, curCount);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Shared Core Implementation (used by both VSP 002 and VSP 003 shims)
 // ---------------------------------------------------------------------------
 class CTimerUnlockCore {
@@ -403,6 +575,7 @@ public:
         , m_sleep1TargetUs(500)
         , m_hookedModules(0)
         , m_maxDirectPacketSize(0)
+        , m_fixEntityListeners(0)
         , m_logToConsole(1)
         , m_logToFile(1)
         , m_active(0)
@@ -481,11 +654,18 @@ public:
             std::snprintf(netPatchStatus, sizeof(netPatchStatus), "Off");
         }
 
-        char msg[768];
+        char entFixStatus[160];
+        if (m_fixEntityListeners != 0) {
+            FixAsrdEntityListeners(entFixStatus, sizeof(entFixStatus));
+        } else {
+            std::snprintf(entFixStatus, sizeof(entFixStatus), "Off");
+        }
+
+        char msg[896];
         if (stSet >= 0) {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s\n",
+                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | FixEntityListeners=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 GetCurrentProcessId(),
                 desired / 10000.0,
@@ -498,17 +678,19 @@ public:
                 m_highResSleep1 ? "On" : "Off",
                 g_sleep1TargetUs,
                 m_hookedModules,
-                netPatchStatus);
+                netPatchStatus,
+                entFixStatus);
         } else {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s\n",
+                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | FixEntityListeners=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 static_cast<unsigned long>(stSet),
                 m_highResSleep1 ? "On" : "Off",
                 g_sleep1TargetUs,
                 m_hookedModules,
-                netPatchStatus);
+                netPatchStatus,
+                entFixStatus);
         }
 
         LogMessage(msg, true);
@@ -535,7 +717,21 @@ public:
     }
 
     const char* GetDescription() const {
-        return "SRCDS Per-Process Timer Unlock v1.3 (Zero-Driver, VSP002/003)";
+        return "SRCDS Per-Process Timer Unlock v1.4 (Zero-Driver, VSP002/003)";
+    }
+
+    void OnMapHook(const char* phase) {
+        ReassertTimer(true);
+        if (m_fixEntityListeners != 0 && !g_entListenersMigrated) {
+            char status[160];
+            if (FixAsrdEntityListeners(status, sizeof(status))) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                    "[srcds_timer_unlock] %s FixEntityListeners=%s\n",
+                    phase ? phase : "Map", status);
+                LogMessage(msg, false);
+            }
+        }
     }
 
     void GameFrame() {
@@ -605,6 +801,7 @@ private:
         m_highResSleep1 = GetPrivateProfileIntA("TimerUnlock", "HighResSleep1", 1, m_iniPath);
         m_sleep1TargetUs = static_cast<LONG>(GetPrivateProfileIntA("TimerUnlock", "Sleep1TargetUs", 500, m_iniPath));
         m_maxDirectPacketSize = GetPrivateProfileIntA("TimerUnlock", "MaxDirectPacketSize", 0, m_iniPath);
+        m_fixEntityListeners = GetPrivateProfileIntA("TimerUnlock", "FixSdkHooksEntityListeners", 0, m_iniPath);
         m_logToConsole = GetPrivateProfileIntA("TimerUnlock", "LogToConsole", 1, m_iniPath);
         m_logToFile = GetPrivateProfileIntA("TimerUnlock", "LogToFile", 1, m_iniPath);
     }
@@ -687,6 +884,7 @@ private:
     LONG m_sleep1TargetUs;
     int m_hookedModules;
     UINT m_maxDirectPacketSize;
+    int m_fixEntityListeners;
     int m_logToConsole;
     int m_logToFile;
     volatile LONG m_active;
@@ -708,8 +906,8 @@ public:
     void Pause(void) override { g_Core.Pause(); }
     void UnPause(void) override { g_Core.UnPause(); }
     const char* GetPluginDescription(void) override { return g_Core.GetDescription(); }
-    void LevelInit(char const*) override { g_Core.ReassertTimer(true); }
-    void ServerActivate(edict_t*, int, int) override { g_Core.ReassertTimer(true); }
+    void LevelInit(char const*) override { g_Core.OnMapHook("LevelInit"); }
+    void ServerActivate(edict_t*, int, int) override { g_Core.OnMapHook("ServerActivate"); }
     void GameFrame(bool) override { g_Core.GameFrame(); }
     void LevelShutdown(void) override {}
     void ClientActive(edict_t*) override {}
@@ -733,8 +931,8 @@ public:
     void Pause(void) override { g_Core.Pause(); }
     void UnPause(void) override { g_Core.UnPause(); }
     const char* GetPluginDescription(void) override { return g_Core.GetDescription(); }
-    void LevelInit(char const*) override { g_Core.ReassertTimer(true); }
-    void ServerActivate(edict_t*, int, int) override { g_Core.ReassertTimer(true); }
+    void LevelInit(char const*) override { g_Core.OnMapHook("LevelInit"); }
+    void ServerActivate(edict_t*, int, int) override { g_Core.OnMapHook("ServerActivate"); }
     void GameFrame(bool) override { g_Core.GameFrame(); }
     void LevelShutdown(void) override {}
     void ClientActive(edict_t*) override {}

@@ -17,7 +17,7 @@
   > L4D2 requires the `../left4dead2/addons/srcds_timer_unlock/srcds_timer_unlock` path in `.vdf`. Always use the `.vdf` from `presets\left4dead2\` rather than the ASRD preset.
 
 - **Alien Swarm: Reactive Drop (`VSP003`)**:
-  1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with `Sleep1TargetUs=0` and `MaxDirectPacketSize=60000`).
+  1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with `Sleep1TargetUs=0`, `MaxDirectPacketSize=60000`, and `FixSdkHooksEntityListeners=1`).
   2. Merge the network and AI CVars from `presets\reactivedrop\cfg\asrd_100tick_horde_sample.cfg` into `reactivedrop\cfg\server.cfg` (back up your original `server.cfg` first).
 
 - **Other 32-bit Source Engine Servers (L4D1 / Portal 2 / CS:GO / TF2 / CS:S)**:
@@ -44,6 +44,7 @@ Run `配置srcds免电源节流.bat` as Administrator:
 | `ReassertIntervalMs` | `5000` | `5000` | Interval (ms) during `GameFrame` to re-assert timer resolution against `winmm!timeBeginPeriod(1)` resets (`0` = off) |
 | `HighPriority` | `0` | `0` | `1` = raise `srcds.exe` to `HIGH_PRIORITY_CLASS`. **Keep `0` if you host and play on the same PC** so the server does not starve your game client |
 | `MaxDirectPacketSize` | `0` | `60000` | **ASRD-only in-memory patch** (bytes, `1200`–`65000`, `0` = off). See the 3 modes below |
+| `FixSdkHooksEntityListeners` | `0` | `1` | **ASRD-only SourceMod `sdkhooks` cross-heap crash fix** (`1` = on, `0` = off): pre-allocates/migrates `gEntList.m_entityListeners` into `tier0.dll` SBH (512 slots); supports both stock `server.dll` and proxied `_server_asrd.dll` |
 | `LogToConsole` | `1` | `1` | Print load/unload status to the SRCDS console via `tier0.dll` `Msg()` |
 | `LogToFile` | `1` | `1` | Write status log to `srcds_timer_unlock.log` in the plugin folder |
 
@@ -97,11 +98,16 @@ Verified via binary disassembly of ASRD's `engine.dll` (server and Steam client 
 ### 4.1 Verify Plugin & Patch Status
 
 - Run `plugin_print` in the SRCDS console and confirm:
-  `SRCDS Per-Process Timer Unlock v1.3 (Zero-Driver, VSP002/003)`
+  `SRCDS Per-Process Timer Unlock v1.4 (Zero-Driver, VSP002/003)`
 - Check `addons\srcds_timer_unlock\srcds_timer_unlock.log`:
-  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off`
-  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000(Patched@0x...)`
+  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | FixEntityListeners=Off`
+  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000(Patched@0x...) | FixEntityListeners=OK(vec=0x...,cap=0->512,cnt=0)`
 - Run `程序\SleepTest.exe` offline: Phase 1 should report ~`15.6 ms` (Windows default) and Phase 2 should drop to ~`1.0 ms` under `0.5 ms` timer resolution.
+
+### 4.2 ASRD Server Crash When Placing Laser Mines With SourceMod `sdkhooks`
+
+- **Cause**: Upstream SourceMod's `sdkhooks.ext.2.swarm.dll` allocates `gEntList.m_entityListeners` (capacity `8`) using static CRT `malloc` (`KERNEL32!HeapAlloc`) instead of `tier0.dll!g_pMemAlloc`. When the 9th `IEntityListener` (e.g. a `CASW_Laser_Mine`) forces `server.dll`/`_server_asrd.dll` to grow the vector via `tier0!Realloc`, `dlrealloc` (`tier0.dll+0x18edc`) misinterprets the Windows LFH heap header as a `dlmalloc` chunk size and crashes with `0xC0000005`.
+- **Fix**: Enable `FixSdkHooksEntityListeners=1` in `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). Whether `sdkhooks` loads before or after `srcds_timer_unlock`, `m_entityListeners` is safely placed in a 512-slot `tier0.dll` Small Block Heap buffer.
 
 ### 4.2 ASRD Client Crash During Extreme Hordes (`net_graph 4 / 5` Bug)
 
