@@ -282,8 +282,107 @@ static void RemoveSleepHooks() {
 }
 
 // ---------------------------------------------------------------------------
-// Optional In-Memory NET_SendPacket Direct-Send Threshold Patch (ASRD engine.dll)
-// Replaces:
+// Optional In-Memory NET_SendLong Split-Queue Removal Patch (ASRD engine.dll)
+// Stock ASRD clamps net_splitrate to 2, so in NET_SendLong chunk index >= 2
+// is deferred to CQueuedPacketSender (25ms+ delay at rate=100000). Because
+// client NET_GetLong only keeps ONE split-packet reassembly slot per server,
+// tick T+1's immediate chunk 0/1 arrives before tick T's delayed chunk 2 and
+// wipes out both packets (mutual self-destruction at 100 tick!).
+// Patching the sole `jge +0x12` (7D 12 -> 90 90) at NET_SendLong makes ALL
+// 1200B chunks fire immediately back-to-back in strict FIFO order.
+// Restored cleanly on Unload() / DLL_PROCESS_DETACH.
+// ---------------------------------------------------------------------------
+static constexpr size_t kSplitQueueSigSize = 33;
+static constexpr size_t kSplitQueuePatchOffset = 13; // 7D 12 (jge +0x12)
+static uint8_t* g_splitQueuePatchAddr = nullptr;
+static uint8_t g_splitQueuePatchOrig[2] = {};
+static bool g_splitQueuePatchApplied = false;
+
+static bool InstallDisableSplitQueuePatch(uintptr_t* outAddr) {
+    if (outAddr) *outAddr = 0;
+    if (g_splitQueuePatchApplied) {
+        if (outAddr) *outAddr = reinterpret_cast<uintptr_t>(g_splitQueuePatchAddr);
+        return true;
+    }
+
+    HMODULE hEngine = GetModuleHandleA("engine.dll");
+    if (!hEngine) return false;
+
+    auto base = reinterpret_cast<uint8_t*>(hEngine);
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    static const uint8_t kMid[9] = {
+        0x8B, 0x54, 0x24, 0x18,       // mov edx, [esp+0x18]
+        0x3B, 0x51, 0x30,             // cmp edx, [ecx+0x30]
+        0x7D, 0x12                    // jge +0x12  <-- patch to 90 90
+    };
+    static const uint8_t kTail[13] = {
+        0x81, 0x78, 0x30, 0xB8, 0xDE, 0x08, 0x00, // cmp dword ptr [eax+0x30], 0x8DEB8
+        0x0F, 0x85, 0xB7, 0x00, 0x00, 0x00        // jne +0xB7 (immediate sendto)
+    };
+
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    uint8_t* found = nullptr;
+    int matchCount = 0;
+
+    for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s, ++sec) {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        size_t sz = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (sz < kSplitQueueSigSize) continue;
+        uint8_t* start = base + sec->VirtualAddress;
+        size_t limit = sz - kSplitQueueSigSize;
+        for (size_t i = 0; i <= limit; ++i) {
+            if (start[i] == 0x8B && start[i + 1] == 0x0D &&
+                start[i + 15] == 0xA1 &&
+                std::memcmp(start + i + 6, kMid, sizeof(kMid)) == 0 &&
+                std::memcmp(start + i + 20, kTail, sizeof(kTail)) == 0) {
+                found = start + i + kSplitQueuePatchOffset;
+                ++matchCount;
+            }
+        }
+    }
+
+    if (matchCount != 1 || !found) return false;
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(found, 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+    g_splitQueuePatchOrig[0] = found[0];
+    g_splitQueuePatchOrig[1] = found[1];
+    found[0] = 0x90;
+    found[1] = 0x90;
+    DWORD dummy = 0;
+    VirtualProtect(found, 2, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), found, 2);
+
+    g_splitQueuePatchAddr = found;
+    g_splitQueuePatchApplied = true;
+    if (outAddr) *outAddr = reinterpret_cast<uintptr_t>(found);
+    return true;
+}
+
+static void RemoveDisableSplitQueuePatch() {
+    if (!g_splitQueuePatchApplied || !g_splitQueuePatchAddr) return;
+    DWORD oldProt = 0;
+    if (VirtualProtect(g_splitQueuePatchAddr, 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        g_splitQueuePatchAddr[0] = g_splitQueuePatchOrig[0];
+        g_splitQueuePatchAddr[1] = g_splitQueuePatchOrig[1];
+        DWORD dummy = 0;
+        VirtualProtect(g_splitQueuePatchAddr, 2, oldProt, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), g_splitQueuePatchAddr, 2);
+    }
+    g_splitQueuePatchApplied = false;
+    g_splitQueuePatchAddr = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Optional In-Memory NET_SendPacket Direct-Send Threshold & Adaptive Fallback
+// (ASRD engine.dll)
+// Replaces the 23 bytes at NET_SendPacket's split decision:
 //   3B FE                    cmp edi, esi
 //   7F 55                    jg  NET_SendLong (+0x59)
 //   8B 0D xx xx xx xx        mov ecx, [net_queued_packet_thread]
@@ -291,17 +390,22 @@ static void RemoveSleepHooks() {
 //   75 04                    jne NET_SendTo (+0x17)
 //   85 ED                    test ebp, ebp
 //   75 42                    jne NET_SendLong (+0x59)
-// With (23 bytes, ONLY applies to connected players where ebp = INetChannel* != NULL;
-// connectionless A2S_INFO / A2S_RULES / Master queries keep stock 1200B -2 splitting!):
-//   85 ED                    test ebp, ebp
-//   75 06                    jne  +0x0A (connected player path)
-//   3B FE                    cmp  edi, esi                ; connectionless: stock 1200B
-//   7F 51                    jg   NET_SendLong (+0x59)
-//   EB 0D                    jmp  NET_SendTo (+0x17)
-//   81 FF <imm32>            cmp  edi, MaxDirectPacketSize; connected player: direct UDP
-//   7F 47                    jg   NET_SendLong (+0x59, preserving esi=1200!)
-//   EB 03                    jmp  NET_SendTo (+0x17)
-//   90 90 90                 nop padding
+//
+// Mode 1 (AdaptiveSplitFallback=0, pure inline 23 bytes):
+//   Connectionless packets (ebp == NULL, A2S/Master) keep stock 1200B split.
+//   Connected players send direct UDP up to MaxDirectPacketSize.
+//
+// Mode 2 (AdaptiveSplitFallback=1, 23 bytes with fast-path):
+//   wireLen <= 1200 (99% of packets) -> direct NET_SendTo (zero call overhead).
+//   ebp == NULL (A2S/Master)         -> stock NET_SendLong.
+//   ebp != NULL && wireLen > 1200    -> calls ShouldUseSplitPacket(ebp, edi):
+//     * Always splits if wireLen > MaxDirectPacketSize.
+//     * Monitors CNetChan m_nOutSequenceNr (+0x08), m_nOutSequenceNrAck (+0x10),
+//       and FLOW_OUTGOING avglatency (+0x564). When unacked packets exceed
+//       normal in-flight budget (e.g. an oversized MissionComplete IPv4-fragmented
+//       datagram dropped by NAT/ISP), fires ONE clean NET_SendLong burst
+//       (non-fragmented 1200B chunks, strict FIFO with DisableSplitQueue=1)
+//       with a per-client reassembly cooldown, cutting 1.53s stalls to ~0.10-0.15s.
 // Restored cleanly on Unload() / DLL_PROCESS_DETACH.
 // ---------------------------------------------------------------------------
 static constexpr size_t kNetPatchSize = 23;
@@ -309,7 +413,131 @@ static uint8_t* g_netPatchAddr = nullptr;
 static uint8_t g_netPatchOrig[kNetPatchSize] = {};
 static bool g_netPatchApplied = false;
 
-static bool InstallNetDirectPatch(uint32_t maxDirectPacket, uintptr_t* outAddr) {
+struct AdaptiveFallbackSlot {
+    void*     chan;
+    int       lastFallbackAck;
+    ULONGLONG lastFallbackTickMs;
+    ULONGLONG lastSeenTickMs;
+};
+static constexpr int kMaxFallbackSlots = 64;
+static AdaptiveFallbackSlot g_fallbackSlots[kMaxFallbackSlots] = {};
+static CRITICAL_SECTION g_fallbackLock;
+static bool g_fallbackLockInit = false;
+static uint32_t g_adaptiveMaxDirect = 60000;
+static int g_adaptiveMarginTicks = 6;
+static int g_logLargePacketMinBytes = 0;
+static int g_peakLoggedWireBytes = 0;
+static ULONGLONG g_lastFallbackLogMs = 0;
+static ULONGLONG g_lastLargeLogMs = 0;
+static volatile LONG g_adaptiveFallbackTotal = 0;
+
+static void LogAdaptiveFallbackEvent(int wireLen, int chunks, int unacked, int threshold, int outSeq, int outSeqAck, int latMs, LONG total);
+static void LogLargePacketEvent(int wireLen, int outSeq, int outSeqAck, int unacked, int latMs, bool isPeak);
+
+static int __fastcall ShouldUseSplitPacket(void* pChan, int wireLen) {
+    if (wireLen > static_cast<int>(g_adaptiveMaxDirect)) {
+        return 1;
+    }
+    if (!pChan) {
+        return 1;
+    }
+
+    const auto* raw = reinterpret_cast<const uint8_t*>(pChan);
+    const int outSeq    = *reinterpret_cast<const int*>(raw + 0x08);
+    const int outSeqAck = *reinterpret_cast<const int*>(raw + 0x10);
+    float avgLat        = *reinterpret_cast<const float*>(raw + 0x564);
+
+    if (!(avgLat >= 0.0f && avgLat <= 2.0f)) {
+        avgLat = 0.05f;
+    }
+    const int latMs = static_cast<int>(avgLat * 1000.0f + 0.5f);
+    const int unacked = (outSeq > 0 && outSeqAck > 0 && outSeq >= outSeqAck) ? (outSeq - outSeqAck) : 0;
+
+    if (g_logLargePacketMinBytes > 0 && wireLen >= g_logLargePacketMinBytes) {
+        ULONGLONG now = GetTickCount64();
+        bool isPeak = (wireLen > g_peakLoggedWireBytes);
+        if (isPeak || (now - g_lastLargeLogMs) >= 1000ULL) {
+            if (isPeak) g_peakLoggedWireBytes = wireLen;
+            g_lastLargeLogMs = now;
+            LogLargePacketEvent(wireLen, outSeq, outSeqAck, unacked, latMs, isPeak);
+        }
+    }
+
+    if (outSeq <= 0 || outSeqAck <= 0 || outSeq < outSeqAck || unacked <= 0 || unacked > 10000) {
+        return 0;
+    }
+
+    int margin = g_adaptiveMarginTicks;
+    if (margin < 3) margin = 3;
+    if (margin > 64) margin = 64;
+
+    int threshold = static_cast<int>(avgLat * 120.0f) + margin;
+    if (threshold < margin) threshold = margin;
+
+    if (unacked < threshold) {
+        return 0;
+    }
+
+    const int chunks = (wireLen + 1187) / 1188;
+    ULONGLONG cooldownMs = static_cast<ULONGLONG>(latMs) + static_cast<ULONGLONG>(chunks) * 10ULL + 50ULL;
+    if (cooldownMs < 110ULL) cooldownMs = 110ULL;
+    if (cooldownMs > 600ULL) cooldownMs = 600ULL;
+
+    const ULONGLONG now = GetTickCount64();
+    bool fireSplit = false;
+    bool shouldLog = false;
+    LONG totalCount = 0;
+
+    if (g_fallbackLockInit) EnterCriticalSection(&g_fallbackLock);
+
+    AdaptiveFallbackSlot* slot = nullptr;
+    AdaptiveFallbackSlot* oldest = &g_fallbackSlots[0];
+    for (int i = 0; i < kMaxFallbackSlots; ++i) {
+        if (g_fallbackSlots[i].chan == pChan) {
+            slot = &g_fallbackSlots[i];
+            break;
+        }
+        if (g_fallbackSlots[i].chan == nullptr) {
+            slot = &g_fallbackSlots[i];
+            break;
+        }
+        if (g_fallbackSlots[i].lastSeenTickMs < oldest->lastSeenTickMs) {
+            oldest = &g_fallbackSlots[i];
+        }
+    }
+    if (!slot) {
+        slot = oldest;
+    }
+    if (slot->chan != pChan) {
+        slot->chan = pChan;
+        slot->lastFallbackAck = 0;
+        slot->lastFallbackTickMs = 0;
+    }
+    slot->lastSeenTickMs = now;
+
+    if (!(slot->lastFallbackAck == outSeqAck &&
+          slot->lastFallbackTickMs != 0 &&
+          (now - slot->lastFallbackTickMs) < cooldownMs)) {
+        slot->lastFallbackAck = outSeqAck;
+        slot->lastFallbackTickMs = now;
+        fireSplit = true;
+        totalCount = InterlockedIncrement(&g_adaptiveFallbackTotal);
+        if (g_lastFallbackLogMs == 0 || (now - g_lastFallbackLogMs) >= 1500ULL) {
+            g_lastFallbackLogMs = now;
+            shouldLog = true;
+        }
+    }
+
+    if (g_fallbackLockInit) LeaveCriticalSection(&g_fallbackLock);
+
+    if (shouldLog) {
+        LogAdaptiveFallbackEvent(wireLen, chunks, unacked, threshold, outSeq, outSeqAck, latMs, totalCount);
+    }
+
+    return fireSplit ? 1 : 0;
+}
+
+static bool InstallNetDirectPatch(uint32_t maxDirectPacket, bool adaptiveFallback, int marginTicks, int logMinBytes, uintptr_t* outAddr) {
     if (outAddr) *outAddr = 0;
     if (g_netPatchApplied) {
         if (outAddr) *outAddr = reinterpret_cast<uintptr_t>(g_netPatchAddr);
@@ -355,26 +583,65 @@ static bool InstallNetDirectPatch(uint32_t maxDirectPacket, uintptr_t* outAddr) 
     if (matchCount != 1 || !found) return false;
 
     uint8_t patch[kNetPatchSize];
-    patch[0]  = 0x85; // test ebp, ebp (INetChannel* chan)
-    patch[1]  = 0xED;
-    patch[2]  = 0x75; // jne +0x0A (connected player -> MaxDirectPacketSize)
-    patch[3]  = 0x06;
-    patch[4]  = 0x3B; // cmp edi, esi (connectionless A2S/Master -> stock 1200B)
-    patch[5]  = 0xFE;
-    patch[6]  = 0x7F; // jg NET_SendLong (+0x59)
-    patch[7]  = 0x51;
-    patch[8]  = 0xEB; // jmp NET_SendTo (+0x17)
-    patch[9]  = 0x0D;
-    patch[10] = 0x81; // cmp edi, maxDirectPacket
-    patch[11] = 0xFF;
-    std::memcpy(&patch[12], &maxDirectPacket, 4);
-    patch[16] = 0x7F; // jg NET_SendLong (+0x59)
-    patch[17] = 0x47;
-    patch[18] = 0xEB; // jmp NET_SendTo (+0x17)
-    patch[19] = 0x03;
-    patch[20] = 0x90;
-    patch[21] = 0x90;
-    patch[22] = 0x90;
+    if (adaptiveFallback) {
+        g_adaptiveMaxDirect = maxDirectPacket;
+        g_adaptiveMarginTicks = marginTicks;
+        g_logLargePacketMinBytes = logMinBytes;
+        g_peakLoggedWireBytes = 0;
+        g_lastFallbackLogMs = 0;
+        g_lastLargeLogMs = 0;
+        std::memset(g_fallbackSlots, 0, sizeof(g_fallbackSlots));
+        if (!g_fallbackLockInit) {
+            InitializeCriticalSection(&g_fallbackLock);
+            g_fallbackLockInit = true;
+        }
+
+        int32_t relCall = static_cast<int32_t>(
+            reinterpret_cast<intptr_t>(&ShouldUseSplitPacket) -
+            reinterpret_cast<intptr_t>(found + 17));
+
+        patch[0]  = 0x3B; // cmp edi, esi (wireLen <= maxroutable 1200?)
+        patch[1]  = 0xFE;
+        patch[2]  = 0x7E; // jle NET_SendTo (+0x17)
+        patch[3]  = 0x13;
+        patch[4]  = 0x85; // test ebp, ebp (connectionless A2S/Master?)
+        patch[5]  = 0xED;
+        patch[6]  = 0x74; // je NET_SendLong (+0x59)
+        patch[7]  = 0x51;
+        patch[8]  = 0x8B; // mov ecx, ebp (arg1 = CNetChan*)
+        patch[9]  = 0xCD;
+        patch[10] = 0x8B; // mov edx, edi (arg2 = wireLen)
+        patch[11] = 0xD7;
+        patch[12] = 0xE8; // call ShouldUseSplitPacket
+        std::memcpy(&patch[13], &relCall, 4);
+        patch[17] = 0x85; // test eax, eax
+        patch[18] = 0xC0;
+        patch[19] = 0x75; // jne NET_SendLong (+0x59)
+        patch[20] = 0x44;
+        patch[21] = 0x90; // fall through to NET_SendTo (+0x17)
+        patch[22] = 0x90;
+    } else {
+        patch[0]  = 0x85; // test ebp, ebp (INetChannel* chan)
+        patch[1]  = 0xED;
+        patch[2]  = 0x75; // jne +0x0A (connected player -> MaxDirectPacketSize)
+        patch[3]  = 0x06;
+        patch[4]  = 0x3B; // cmp edi, esi (connectionless A2S/Master -> stock 1200B)
+        patch[5]  = 0xFE;
+        patch[6]  = 0x7F; // jg NET_SendLong (+0x59)
+        patch[7]  = 0x51;
+        patch[8]  = 0xEB; // jmp NET_SendTo (+0x17)
+        patch[9]  = 0x0D;
+        patch[10] = 0x81; // cmp edi, maxDirectPacket
+        patch[11] = 0xFF;
+        std::memcpy(&patch[12], &maxDirectPacket, 4);
+        patch[16] = 0x7F; // jg NET_SendLong (+0x59)
+        patch[17] = 0x47;
+        patch[18] = 0xEB; // jmp NET_SendTo (+0x17)
+        patch[19] = 0x03;
+        patch[20] = 0x90;
+        patch[21] = 0x90;
+        patch[22] = 0x90;
+    }
 
     DWORD oldProt = 0;
     if (!VirtualProtect(found, kNetPatchSize, PAGE_EXECUTE_READWRITE, &oldProt)) {
@@ -869,6 +1136,10 @@ public:
         , m_sleep1TargetUs(500)
         , m_hookedModules(0)
         , m_maxDirectPacketSize(0)
+        , m_disableSplitQueue(0)
+        , m_adaptiveSplitFallback(0)
+        , m_adaptiveFallbackMarginTicks(6)
+        , m_logLargePacketMinBytes(0)
         , m_fixEntityListeners(0)
         , m_fixPackedEntityPool(0)
         , m_logToConsole(1)
@@ -931,16 +1202,37 @@ public:
             m_hookedModules = InstallSleepHooks();
         }
 
-        char netPatchStatus[96];
+        char splitQueueStatus[64];
+        if (m_disableSplitQueue != 0) {
+            uintptr_t sqAddr = 0;
+            if (InstallDisableSplitQueuePatch(&sqAddr)) {
+                std::snprintf(splitQueueStatus, sizeof(splitQueueStatus), "On(Patched@0x%08lX)",
+                    static_cast<unsigned long>(sqAddr));
+            } else {
+                std::snprintf(splitQueueStatus, sizeof(splitQueueStatus), "SigNotFound");
+            }
+        } else {
+            std::snprintf(splitQueueStatus, sizeof(splitQueueStatus), "Off");
+        }
+
+        char netPatchStatus[144];
         if (m_maxDirectPacketSize > 0) {
             uint32_t clamped = m_maxDirectPacketSize;
             if (clamped < 1200) clamped = 1200;
             if (clamped > 65000) clamped = 65000;
             uintptr_t patchAddr = 0;
-            if (InstallNetDirectPatch(clamped, &patchAddr)) {
-                std::snprintf(netPatchStatus, sizeof(netPatchStatus), "%lu(Patched@0x%08lX)",
-                    static_cast<unsigned long>(clamped),
-                    static_cast<unsigned long>(patchAddr));
+            const bool useAdaptive = (m_adaptiveSplitFallback != 0);
+            if (InstallNetDirectPatch(clamped, useAdaptive, m_adaptiveFallbackMarginTicks, m_logLargePacketMinBytes, &patchAddr)) {
+                if (useAdaptive) {
+                    std::snprintf(netPatchStatus, sizeof(netPatchStatus), "%lu+Adaptive(margin=%d,Patched@0x%08lX)",
+                        static_cast<unsigned long>(clamped),
+                        m_adaptiveFallbackMarginTicks,
+                        static_cast<unsigned long>(patchAddr));
+                } else {
+                    std::snprintf(netPatchStatus, sizeof(netPatchStatus), "%lu(Patched@0x%08lX)",
+                        static_cast<unsigned long>(clamped),
+                        static_cast<unsigned long>(patchAddr));
+                }
             } else {
                 std::snprintf(netPatchStatus, sizeof(netPatchStatus), "%lu(SigNotFound)",
                     static_cast<unsigned long>(clamped));
@@ -963,11 +1255,11 @@ public:
             std::snprintf(poolFixStatus, sizeof(poolFixStatus), "Off");
         }
 
-        char msg[1024];
+        char msg[1280];
         if (stSet >= 0) {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | FixEntityListeners=%s | FixPackedEntityPool=%s\n",
+                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 GetCurrentProcessId(),
                 desired / 10000.0,
@@ -981,18 +1273,20 @@ public:
                 g_sleep1TargetUs,
                 m_hookedModules,
                 netPatchStatus,
+                splitQueueStatus,
                 entFixStatus,
                 poolFixStatus);
         } else {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | FixEntityListeners=%s | FixPackedEntityPool=%s\n",
+                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 static_cast<unsigned long>(stSet),
                 m_highResSleep1 ? "On" : "Off",
                 g_sleep1TargetUs,
                 m_hookedModules,
                 netPatchStatus,
+                splitQueueStatus,
                 entFixStatus,
                 poolFixStatus);
         }
@@ -1004,6 +1298,7 @@ public:
     void Unload() {
         RemovePackedEntityPoolFix();
         RemoveNetDirectPatch();
+        RemoveDisableSplitQueuePatch();
         RemoveSleepHooks();
         ReleaseTimer("Unload");
         InterlockedExchange(&m_loaded, 0);
@@ -1022,7 +1317,7 @@ public:
     }
 
     const char* GetDescription() const {
-        return "SRCDS Per-Process Timer Unlock v1.5 (Zero-Driver, VSP002/003)";
+        return "SRCDS Per-Process Timer Unlock v1.6 (Zero-Driver, VSP002/003)";
     }
 
     void LogExternal(const char* text) {
@@ -1110,6 +1405,10 @@ private:
         m_highResSleep1 = GetPrivateProfileIntA("TimerUnlock", "HighResSleep1", 1, m_iniPath);
         m_sleep1TargetUs = static_cast<LONG>(GetPrivateProfileIntA("TimerUnlock", "Sleep1TargetUs", 500, m_iniPath));
         m_maxDirectPacketSize = GetPrivateProfileIntA("TimerUnlock", "MaxDirectPacketSize", 0, m_iniPath);
+        m_disableSplitQueue = GetPrivateProfileIntA("TimerUnlock", "DisableSplitQueue", 0, m_iniPath);
+        m_adaptiveSplitFallback = GetPrivateProfileIntA("TimerUnlock", "AdaptiveSplitFallback", 0, m_iniPath);
+        m_adaptiveFallbackMarginTicks = static_cast<int>(GetPrivateProfileIntA("TimerUnlock", "AdaptiveFallbackMarginTicks", 6, m_iniPath));
+        m_logLargePacketMinBytes = static_cast<int>(GetPrivateProfileIntA("TimerUnlock", "LogLargePacketMinBytes", 0, m_iniPath));
         m_fixEntityListeners = GetPrivateProfileIntA("TimerUnlock", "FixSdkHooksEntityListeners", 0, m_iniPath);
         m_fixPackedEntityPool = GetPrivateProfileIntA("TimerUnlock", "FixPackedEntityPoolClear", 0, m_iniPath);
         m_logToConsole = GetPrivateProfileIntA("TimerUnlock", "LogToConsole", 1, m_iniPath);
@@ -1194,6 +1493,10 @@ private:
     LONG m_sleep1TargetUs;
     int m_hookedModules;
     UINT m_maxDirectPacketSize;
+    int m_disableSplitQueue;
+    int m_adaptiveSplitFallback;
+    int m_adaptiveFallbackMarginTicks;
+    int m_logLargePacketMinBytes;
     int m_fixEntityListeners;
     int m_fixPackedEntityPool;
     int m_logToConsole;
@@ -1215,6 +1518,22 @@ static void LogPoolOverflowPrevented(size_t totalSlots, int liveBlocks, int peak
         liveBlocks,
         peakAlloc,
         g_poolClearPrevented);
+    g_Core.LogExternal(msg);
+}
+
+static void LogAdaptiveFallbackEvent(int wireLen, int chunks, int unacked, int threshold, int outSeq, int outSeqAck, int latMs, LONG total) {
+    char msg[256];
+    std::snprintf(msg, sizeof(msg),
+        "[srcds_timer_unlock] AdaptiveSplitFallback: wire=%dB chunks=%d unacked=%d/%d (out=%d ack=%d lat=%dms) total=%ld -> NET_SendLong\n",
+        wireLen, chunks, unacked, threshold, outSeq, outSeqAck, latMs, total);
+    g_Core.LogExternal(msg);
+}
+
+static void LogLargePacketEvent(int wireLen, int outSeq, int outSeqAck, int unacked, int latMs, bool isPeak) {
+    char msg[256];
+    std::snprintf(msg, sizeof(msg),
+        "[srcds_timer_unlock] LargeWirePacket%s: wire=%dB unacked=%d (out=%d ack=%d lat=%dms)\n",
+        isPeak ? "(PEAK)" : "", wireLen, unacked, outSeq, outSeqAck, latMs);
     g_Core.LogExternal(msg);
 }
 
@@ -1299,8 +1618,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         if (lpReserved == nullptr) {
             RemovePackedEntityPoolFix();
             RemoveNetDirectPatch();
+            RemoveDisableSplitQueuePatch();
             RemoveSleepHooks();
             g_Core.ReleaseTimer("DLL_PROCESS_DETACH");
+            if (g_fallbackLockInit) {
+                DeleteCriticalSection(&g_fallbackLock);
+                g_fallbackLockInit = false;
+            }
         }
         if (g_tlsTimerSlot != TLS_OUT_OF_INDEXES) {
             TlsFree(g_tlsTimerSlot);

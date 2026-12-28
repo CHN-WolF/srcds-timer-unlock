@@ -1,6 +1,6 @@
 [中文](使用教程.md) | **English** · [← Back to README](README_EN.md)
 
-# User Guide & Technical Deep-Dive
+# User Guide & How It Works
 
 ## 1. Installation & First-Time Setup
 
@@ -17,11 +17,11 @@
   > L4D2 requires the `../left4dead2/addons/srcds_timer_unlock/srcds_timer_unlock` path in `.vdf`. Always use the `.vdf` from `presets\left4dead2\` rather than the ASRD preset.
 
 - **Alien Swarm: Reactive Drop (`VSP003`)**:
-  1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with `Sleep1TargetUs=0`, `MaxDirectPacketSize=60000`, `FixSdkHooksEntityListeners=1`, and `FixPackedEntityPoolClear=1`).
+  1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with timer unlock, direct large-packet sending, and both crash fixes enabled; to enable v1.6 adaptive split recovery, also set `DisableSplitQueue=1` and `AdaptiveSplitFallback=1` in `.ini`).
   2. Merge the network and AI CVars from `presets\reactivedrop\cfg\asrd_100tick_horde_sample.cfg` into `reactivedrop\cfg\server.cfg` (back up your original `server.cfg` first).
 
 - **Other 32-bit Source Engine Servers (L4D1 / Portal 2 / CS:GO / TF2 / CS:S)**:
-  Copy `srcds_timer_unlock.dll` and `srcds_timer_unlock.ini` (keeping `MaxDirectPacketSize=0`) into `<game>\addons\srcds_timer_unlock\` and create `<game>\addons\srcds_timer_unlock.vdf` using that game's standard VDF path convention.
+  Copy `srcds_timer_unlock.dll` and `srcds_timer_unlock.ini` (keeping all ASRD-only switches at `0`) into `<game>\addons\srcds_timer_unlock\` and create `<game>\addons\srcds_timer_unlock.vdf` using that game's standard VDF path convention.
 
 ### 1.2 Exempt `srcds.exe` from Windows Power Throttling (Recommended)
 
@@ -36,61 +36,69 @@ Run `配置srcds免电源节流.bat` as Administrator:
 
 ## 2. Configuration Reference (`srcds_timer_unlock.ini`)
 
-| Key | L4D2 Preset | ASRD Preset | Description |
+| Key | L4D2 Recommended | ASRD Recommended | Description |
 |---|---:|---:|---|
 | `TargetResolution100ns` | `5000` | `5000` | Timer resolution in 100 ns units (`5000` = 0.5 ms, `10000` = 1.0 ms, `0` = finest hardware resolution) |
-| `HighResSleep1` | `1` | `1` | `1` = hook `Sleep(1)` in `engine.dll` / `dedicated.dll` / `tier0.dll` to break the ~667 FPS alignment cap; `0` = off |
-| `Sleep1TargetUs` | `150` | `0` | Target microseconds when `HighResSleep1=1`: `1`–`1000` uses a high-resolution waitable timer (lower CPU, may align near ~667 FPS under load); `0` uses `SwitchToThread()` to reach **900–1000 SV** (higher CPU usage) |
-| `ReassertIntervalMs` | `5000` | `5000` | Interval (ms) during `GameFrame` to re-assert timer resolution against `winmm!timeBeginPeriod(1)` resets (`0` = off) |
-| `HighPriority` | `0` | `0` | `1` = raise `srcds.exe` to `HIGH_PRIORITY_CLASS`. **Keep `0` if you host and play on the same PC** so the server does not starve your game client |
-| `MaxDirectPacketSize` | `0` | `60000` | **ASRD-only in-memory patch** (bytes, `1200`–`65000`, `0` = off). See the 3 modes below |
-| `FixSdkHooksEntityListeners` | `0` | `1` | **ASRD-only SourceMod `sdkhooks` cross-heap crash fix** (`1` = on, `0` = off): pre-allocates/migrates `gEntList.m_entityListeners` into `tier0.dll` SBH (512 slots); supports both stock `server.dll` and proxied `_server_asrd.dll` |
-| `FixPackedEntityPoolClear` | `0` | `1` | **ASRD-only mapchange `CUtlRBTree overflow!` fix** (`1` = on, `0` = off): replaces `CClassMemoryPool<PackedEntity>::Clear()` inside `CFrameSnapshotManager::LevelChanged()`, lifting the 16-bit RBTree `65,534`-block limit |
-| `LogToConsole` | `1` | `1` | Print load/unload status to the SRCDS console via `tier0.dll` `Msg()` |
-| `LogToFile` | `1` | `1` | Write status log to `srcds_timer_unlock.log` in the plugin folder |
+| `HighResSleep1` | `1` | `1` | `1` = replace `Sleep(1)` in core SRCDS modules to break the ~667 FPS alignment cap; `0` = off |
+| `Sleep1TargetUs` | `150` | `0` | Target wait in microseconds when `HighResSleep1=1`: `1`–`1000` uses a high-resolution waitable timer (lower CPU, may align near ~667 FPS under load); `0` uses thread yield (`SwitchToThread`) to sustain **900–1000 SV** (higher CPU usage) |
+| `ReassertIntervalMs` | `5000` | `5000` | Interval (ms) to re-assert timer resolution in case another component resets it back to 1 ms (`0` = off) |
+| `HighPriority` | `0` | `0` | `1` = raise `srcds.exe` to high process priority. **Keep `0` if you host and play on the same PC** so the server does not starve your game client |
+| `MaxDirectPacketSize` | `0` | `60000` | **ASRD-only direct-send packet ceiling** (bytes, `1200`–`65000`, `0` = off). See the 3 modes below |
+| `DisableSplitQueue` | `0` | `1` | **ASRD-only (v1.6)**: `1` = remove split-packet queue deferral so all `1200 B` chunks send immediately in FIFO order, preventing 100-tick split collisions |
+| `AdaptiveSplitFallback` | `0` | `1` | **ASRD-only (v1.6)**: `1` = enable per-player adaptive split recovery (best paired with `MaxDirectPacketSize > 0` and `DisableSplitQueue=1`); uses direct large packets normally and switches only affected players to a queue-free `1200 B` recovery burst on drop |
+| `AdaptiveFallbackMarginTicks` | `6` | `6` | **ASRD-only (v1.6)**: Extra unacknowledged packet margin before triggering adaptive fallback (`3`–`64`, default `6`). Lower = faster recovery; higher = fewer false triggers on jittery links |
+| `LogLargePacketMinBytes` | `0` | `0` | **ASRD-only diagnostic (v1.6)**: Active only when `AdaptiveSplitFallback=1`. Set to a non-zero byte threshold (e.g. `1440` or `2000`) to log large outgoing packets and new peaks; `0` = off |
+| `FixSdkHooksEntityListeners` | `0` | `1` | **ASRD-only `sdkhooks` cross-heap crash fix** (`1` = on, `0` = off): pre-allocates 512 slots for the entity listener list inside the engine's `tier0` allocator; supports both stock `server.dll` and proxied `_server_asrd.dll` |
+| `FixPackedEntityPoolClear` | `0` | `1` | **ASRD-only mapchange `CUtlRBTree overflow!` fix** (`1` = on, `0` = off): replaces snapshot pool cleanup on mapchange, lifting the 16-bit RBTree `65,534`-node cap |
+| `LogToConsole` | `1` | `1` | Print load/unload and diagnostic messages to the SRCDS console |
+| `LogToFile` | `1` | `1` | Write logs to `srcds_timer_unlock.log` in the plugin folder |
 
-### `MaxDirectPacketSize` Modes (ASRD `engine.dll` Only)
+### `MaxDirectPacketSize` Modes (ASRD Only)
 
-Edit `srcds_timer_unlock.ini` and restart the server to switch modes:
+Edit `srcds_timer_unlock.ini` and restart the server to apply:
 
 | Value | Mode | Behavior & Best Fit |
 |---:|---|---|
-| `60000` | **Full Unsplit Direct UDP (ASRD Recommended)** | Sends LZSS-compressed snapshots up to 60 KB as a single UDP datagram, bypassing both server split-packet queueing and the client 1-chunk-per-frame bug. Best for localhost, LAN, and public broadband paths that forward IPv4 fragments |
-| `1440` | **Zero-IPv4-Fragmentation Safe MTU** | Sends `1201–1440 B` packets unsplit (within PPPoE `1464 B` UDP payload MTU) while still splitting `>1440 B` at `1200 B` chunks. Switch here if external players on restrictive campus/carrier NATs drop IPv4 fragments |
-| `0` | **Disabled (Stock `1200 B`)** | Leaves `engine.dll` memory untouched (default for L4D2 and all other games). If using `0` on ASRD, keep `net_splitpacket_maxrate <= 144000–180000` to avoid overflowing clients' `64 KB` receive buffers |
+| `60000` | **Full Direct Large-Packet UDP (ASRD Recommended)** | Sends compressed snapshots up to `60 KB` as a single UDP packet, bypassing split queueing and the client 1-chunk-per-frame bug. Pair with v1.6 `DisableSplitQueue=1` + `AdaptiveSplitFallback=1` for both peak smoothness and automatic external drop recovery |
+| `1440` | **Zero-IPv4-Fragmentation Safe MTU** | Sends `1201–1440 B` packets directly (within PPPoE `1464 B` payload MTU) and splits larger packets into `1200 B` chunks. Best paired with `DisableSplitQueue=1` if external routes strictly block IPv4 fragments |
+| `0` | **Disabled (Stock `1200 B`)** | Leaves packet sending untouched (default for L4D2 and all other games). If using `0` on ASRD, keep `net_splitpacket_maxrate <= 144000–180000` to avoid overflowing clients' receive buffers |
 
 ---
 
-## 3. ASRD 100-Tick Horde Root-Cause Analysis & Benchmarks
+## 3. ASRD 100-Tick Horde Packet Optimization & Benchmarks
 
-### 3.1 Why ASRD Spikes Ping & Choke During Heavy Hordes
+Loaded as a standard Valve Server Plugin (VSP), `srcds_timer_unlock` applies its adjustments strictly inside `srcds.exe` memory: **no disk files are modified, no kernel driver is installed, and no client-side modifications are needed** (100% VAC-safe). Everything reverts automatically on unload or exit.
 
-Verified via binary disassembly of ASRD's `engine.dll` (server and Steam client binaries are byte-identical, SHA256 prefix `d41abc19018d2a2e`):
+### 3.1 Why Tuned CVars Still Spike Ping & Input Lag Once `in` Exceeds `2400`
 
-1. **Stock Client Split-Packet Bug (`NET_ReceiveDatagram` @ `0x10087df0`)**:
-   - Once per client render frame, `CClientState::ReadPackets` calls `NET_ProcessSocket`, which loops `while ((pkt = NET_GetPacket(...)) != NULL)`.
-   - **Unsplit packets**: `NET_ReceiveDatagram` returns `true`, draining all queued datagrams in a single frame.
-   - **Split packets (header `-2` / `0xFFFFFFFE`)**: Before the final chunk arrives, `NET_GetLong` returns `false`, and `NET_ReceiveDatagram` (`0x10087f87`) **returns `false` immediately instead of looping `recvfrom()`**—aborting socket reads for the rest of the render frame.
-   - As a result, **the client can drain at most 1 split chunk per render frame**. When combat drops client FPS to `106–152`, max split receive throughput is hard-capped at `~145 chunks/s` (~`170 KB/s`; a 60 FPS VSync player caps at `60 chunks/s`).
-   - Meanwhile, `NET_OpenSocket` never increases `SO_RCVBUF`, leaving Windows' default **`64 KB` (~54 chunks)**. Pushing `net_splitpacket_maxrate >= 260000` (`212 chunks/s`) overflows `64 KB` in under 2 seconds **even on pure localhost**, queuing `300–500 ms` of backlog and silently dropping chunks—triggering delta-compression collapse (`7600–8500 B` snapshots) and ping lockups.
-2. **Server Split Queue & High-`SV` Inflated Choke**:
-   - `NET_SendPacket` (`0x10088fd0`) hard-clamps direct sends to `0x4B0 (1200 B)`. Larger snapshots enter `NET_SendLong` + `CQueuedPacketSender`; while any chunk waits in the queue, `CNetChan::CanPacket()` returns `false`, and at `sv ≈ 990` `SetChoked()` increments every `1 ms`, inflating a 4–5 ms queue wait into `choke 80+`.
-   - Note that `net_maxcleartime 0` skips the clear-time clamp entirely; use `0.001`.
-3. **Why a Server-Only In-Memory Patch Works Without Touching Clients**:
-   - Unmodified clients call `recvfrom()` with a **`96,016`-byte (`0x17710`)** buffer (`0x10087e34`) and decompress `-3` LZSS datagrams directly into `CNetChan::ProcessPacket` (no `1200 B` check), completely skipping the `-2` `NET_GetLong` path.
-   - At load time, `v1.3` locates a unique 23-byte signature in `engine.dll` (`RVA 0x89061`, ASLR-safe), replaces the `cmp edi, esi` limit with `MaxDirectPacketSize` while keeping `esi=1200` intact for fallback splits, and restores the original 23 bytes on unload.
+Even with server network CVars maxed out, stock ASRD enforces hard engine limits: any snapshot larger than `1200` bytes must be split into chunks, and `net_splitrate` is locked to `2`—meaning the server sends at most the first 2 chunks (`~2400` bytes total) immediately.
 
-### 3.2 Benchmark Summary (100-Tick, 8 Marines, Heavy Workshop Horde)
+During heavy hordes, the moment the single-packet size shown first on the `in:` line of `net_graph 4` exceeds **`~2400` bytes** (3+ split chunks), three stock engine flaws collide:
 
-| Test Round | Key Settings | Route | `sv` | Avg `in` | Peak Packet | `ping` | `loss` | `choke` | Result |
+1. **Chunk 3+ Is Forced Into the Deferred Send Queue**: Extra chunks are delayed in the server's queued packet sender. At high `sv` (~990), any pending chunk in that queue repeatedly increments `choke` and stalls snapshot completion. (Also keep `net_maxcleartime` at `0.001`, not `0`, which skips the clear-time clamp.)
+2. **100-Tick Split-Packet Self-Destruction**: Clients keep only **one** split-packet reassembly slot per server. At 100 tick (10 ms per tick), tick `T+1`'s immediate chunks 0–1 arrive before tick `T`'s queued chunk 2, overwriting the incomplete packet and discarding both frames.
+3. **Client 1-Chunk-Per-Frame Receive Bug**: When receiving split chunks, the client exits its socket-read loop immediately whenever a packet is not yet complete—draining at most 1 split chunk per render frame. If combat drops client FPS to `106–152`, split intake caps at `~145 chunks/s` (only `60 chunks/s` at 60 FPS). With Windows' default `64 KB` socket receive buffer (~54 chunks), even pure localhost overflows in under 2 seconds, piling up latency, breaking delta compression (ballooning packets to `7600–8500 B`), and making controls feel sluggish.
+
+### 3.2 How the Plugin Fixes It Without Touching Clients
+
+1. **Direct Large-Packet Delivery (`MaxDirectPacketSize=60000`)**:
+   Stock clients already allocate a **`96 KB`** receive buffer for complete compressed UDP packets and process them directly—**never entering the split-packet code path**. By raising the in-memory direct-send threshold for connected players to `60 KB`, horde snapshots arrive as a single compressed packet, bypassing `1200 B` splitting, the `2400 B` queue bottleneck, and the client 1-chunk-per-frame bug—staying smooth with zero `choke` even at `5000 B+` packets. Connectionless server-browser queries (A2S / Steam Master) stay on standard `1200 B` splitting.
+2. **v1.6 Queue-Free Splitting + Adaptive External Drop Recovery (`DisableSplitQueue=1` + `AdaptiveSplitFallback=1`)**:
+   A few restrictive ISPs, routers, or carrier NATs drop oversized IPv4-fragmented UDP packets (for example during mission completion or extreme horde spikes), causing ~`1.5 s` stalls. v1.6 solves this with two coordinated steps:
+   - **Remove Split-Packet Queue Deferral**: All `1200 B` chunks fire back-to-back in strict FIFO order whenever splitting is used, eliminating 100-tick chunk collisions.
+   - **Per-Player Adaptive Fallback**: Continuously tracks each player's unacknowledged packet count (`outSeq - outSeqAck`) and average latency. **On healthy connections, everyone stays on full direct large packets; if one player's unacknowledged packets suddenly spike (indicating a dropped large packet), only that player receives a queue-free `1200 B` split burst** (with a brief per-client cooldown to protect reassembly), cutting `~1.5 s` stalls down to `~0.1 s`.
+
+### 3.3 Benchmark Summary (100-Tick, 8 Marines, Heavy Workshop Horde)
+
+| Test Round | Key Settings | Route | `sv` | Avg Rate | Peak Packet | `ping` | `loss` | `choke` | Result |
 |---|---|---|---:|---:|---:|---:|---:|---:|---|
 | Baseline v1 | `split_maxrate 144000` / `updaterate 100` | Public | `961–971` | `153–159 k/s` | `5274 B` | `30–35 ms` | `0` | `9 → 92` | Heavy choke |
 | Control v5 | `split_maxrate 180000` / `updaterate 66` | Public | `950–990` | `75–138 k/s` | `3824 B` | `11–33 ms` | `0` | `8 → 82` | `64.3/66` arrived, inflated choke |
 | Stress v6 | `split_maxrate 260000` / `updaterate 60` | Public | `943–990` | `97–112 k/s` | `7630 B` | `14 → 502 ms` | `0 → 20` | `0 → 68` | Loss spiral & ping explosion |
-| Localhost v7 | Same as v6, direct localhost connect | **Localhost** | `934–990` | `97.77 k/s` | `8519 B` | `20 → 133 ms` | `0 → 16` | `2 → 41` | Confirmed engine bug |
-| **Final v8** | **`v1.3 MaxDirectPacketSize=60000` + `100/s` + AI CVars** | **Local + Public** | **`943–990`** | **`187–222 k/s`** | **`5389 B`** | **`13–24 ms`** | **`0`** | **`0`** | **Smooth, zero loss/choke** |
+| Localhost v7 | Same as v6, direct localhost connect | **Localhost** | `934–990` | `97.77 k/s` | `8519 B` | `20 → 133 ms` | `0 → 16` | `2 → 41` | Confirmed client 1-chunk bug |
+| **Optimized** | **`MaxDirectPacketSize=60000` + `100/s` + AI CVars** | **Local + Public** | **`943–990`** | **`187–222 k/s`** | **`5389 B`** | **`13–24 ms`** | **`0`** | **`0`** | **Smooth, zero loss/choke** |
 
-> Combined with the 8 AI think optimization CVars in `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg`, an isolated 100-drone `vprof` benchmark measured `-20%` average and `-62%` peak `_Host_RunFrame_Server` time (`2.120 ms → 0.805 ms`).
+> Paired with the 8 AI think CVars in `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg`, an isolated 100-drone benchmark cut average server frame time by **20%** and peak frame time by **62%** (`2.120 ms → 0.805 ms`).
 
 ---
 
@@ -99,35 +107,36 @@ Verified via binary disassembly of ASRD's `engine.dll` (server and Steam client 
 ### 4.1 Verify Plugin & Patch Status
 
 - Run `plugin_print` in the SRCDS console and confirm:
-  `SRCDS Per-Process Timer Unlock v1.5 (Zero-Driver, VSP002/003)`
+  `SRCDS Per-Process Timer Unlock v1.6 (Zero-Driver, VSP002/003)`
 - Check `addons\srcds_timer_unlock\srcds_timer_unlock.log`:
-  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | FixEntityListeners=Off | FixPackedEntityPool=Off`
-  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000(Patched@0x...) | FixEntityListeners=OK(vec=0x...,cap=0->512,cnt=0) | FixPackedEntityPool=OK(call@0x...,dtor=0x...,clear=0x...)`
+  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | DisableSplitQueue=Off | FixEntityListeners=Off | FixPackedEntityPool=Off`
+  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000+Adaptive(margin=6,Patched@0x...) | DisableSplitQueue=On(Patched@0x...) | FixEntityListeners=OK(...) | FixPackedEntityPool=OK(...)`
+  - Whenever v1.6 adaptive recovery triggers in-game, the log records `AdaptiveSplitFallback: wire=...B chunks=... unacked=.../... -> NET_SendLong`.
 - Run `程序\SleepTest.exe` offline: Phase 1 should report ~`15.6 ms` (Windows default) and Phase 2 should drop to ~`1.0 ms` under `0.5 ms` timer resolution.
 
 ### 4.2 ASRD Server Crash When Placing Laser Mines With SourceMod `sdkhooks`
 
-- **Cause**: Upstream SourceMod's `sdkhooks.ext.2.swarm.dll` allocates `gEntList.m_entityListeners` (capacity `8`) using static CRT `malloc` (`KERNEL32!HeapAlloc`) instead of `tier0.dll!g_pMemAlloc`. When the 9th `IEntityListener` (e.g. a `CASW_Laser_Mine`) forces `server.dll`/`_server_asrd.dll` to grow the vector via `tier0!Realloc`, `dlrealloc` (`tier0.dll+0x18edc`) misinterprets the Windows LFH heap header as a `dlmalloc` chunk size and crashes with `0xC0000005`.
-- **Fix**: Enable `FixSdkHooksEntityListeners=1` in `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). Whether `sdkhooks` loads before or after `srcds_timer_unlock`, `m_entityListeners` is safely placed in a 512-slot `tier0.dll` Small Block Heap buffer.
+- **Cause**: SourceMod's `sdkhooks.ext.2.swarm.dll` initializes the entity listener list with 8 slots from the default CRT heap instead of the engine's `tier0` allocator. When the 9th entity listener (such as a Laser Mine) triggers growth, the server attempts to reallocate that foreign heap block through `tier0`, causing an immediate `0xC0000005` crash.
+- **Fix**: Enable `FixSdkHooksEntityListeners=1` in `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). Whether `sdkhooks` loads before or after `srcds_timer_unlock`, the list is pre-allocated/migrated to **512 slots** inside the engine's `tier0` allocator so subsequent growth never crosses heaps.
 
 ### 4.3 ASRD Mapchange Crash on 100-Tick Horde Servers (`CUtlRBTree overflow!`)
 
-- **Cause**: Stock `engine.dll` `CClassMemoryPool<PackedEntity>::Clear()` (`public/tier1/mempool.h`) inserts every block on `m_pHeadOfFreeList` into a temporary 16-bit `CUtlRBTree<void*, unsigned short>` (hard cap `65,534`) during `CFrameSnapshotManager::LevelChanged()`, even when `m_BlocksAllocated == 0`. Whenever peak `PackedEntity` allocations exceed `65,534` on a 100-tick multi-player horde map, the next mapchange crashes with `Sys_Error: CUtlRBTree overflow!` (`sm-stringpool-fix` only targets `server.dll`'s entity string pool and does not prevent this crash).
-- **Fix**: Enable `FixPackedEntityPoolClear=1` in `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). It calls `CUtlMemoryPool::Clear()` directly when `m_BlocksAllocated == 0` and falls back to a 32-bit sorted-array sweep otherwise, logging `FixPackedEntityPool prevented CUtlRBTree overflow!` whenever a `>= 65,534`-slot pool is cleared safely.
+- **Cause**: When clearing the `PackedEntity` snapshot memory pool on mapchange, the stock engine inserts every free block into a temporary 16-bit red-black tree (hard cap `65,534` nodes), even when zero active entities remain. Once a 100-tick multi-player horde map exceeds `65,534` peak allocations, the next mapchange crashes with `CUtlRBTree overflow!` (`sm-stringpool-fix` only covers the entity string pool and does not prevent this crash).
+- **Fix**: Enable `FixPackedEntityPoolClear=1` in `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). When zero active objects remain it clears the pool directly without building the tree; otherwise it uses a 32-bit sorted array with no `65,534` cap, logging `FixPackedEntityPool prevented CUtlRBTree overflow!` whenever an overflow is avoided.
 
-### 4.4 ASRD Client Crash During Extreme Hordes (`mat_queue_mode 2` 16 MB Queued Vertex Pool + `net_graph >= 2` Double Bug)
+### 4.4 ASRD Client Crash During Extreme Hordes (`mat_queue_mode 2` + `net_graph >= 2`)
 
-- **Cause**: Unrelated to server-side networking—this is the combined result of two stock client rendering bugs (verified across two independent dumps at `client.dll+0x633B07`, `EAX=0x00000018`, `EBX=5000`, active `m_QueuedRenderContexts[0/1]`, while total process RAM was only `1.4 GB`):
-  1. **`mat_queue_mode 2` 16 MB per-frame vertex stack cap & missing `NULL` check**: In multithreaded rendering (`mat_queue_mode 2`), the main thread buffers every dynamic mesh in the entire frame (aliens, fire/acid/muzzle particles, beams, decals, HUD) into `CMatQueuedRenderContext::m_VertexMemory`, hard-capped at **`16 MB`** (`0x1000000` at `materialsystem.dll+0x20B75`) and never flushed mid-frame (48 B vertices fill 24× faster than 2 B indices). When a mega-horde frame exhausts `16 MB`, `AllocVertices()` returns `NULL`, and `CMatQueuedMesh::LockMesh` (`materialsystem.dll+0x212B9`) **never checks for `NULL`**—passing `0` into `ComputeVertexDescription()` and exposing `m_pColor = 0x00000018`, crashing with `0xC0000005`. By contrast, `mat_queue_mode 0` (single-threaded) submits directly through `CDynamicMeshDX8` via GPU ring-buffer `DISCARD` (no 16 MB per-frame accumulation) and falls back safely to `s_DummyData` on lock failure.
-  2. **`net_graph >= 2` end-of-frame batch-allocation bug**: Whenever `net_graph` is `2–5` (with `net_graphshowlatency 1`), `CNetGraphPanel::DrawLineSegments` (`client.dll+0x633880`) runs at the very end of the frame after 3D horde rendering has nearly filled the 16 MB pool. Once line segments exceed `5000` (`5561` / `5589`), it computes `totalLines * 2` (`~536 KB`) outside the 5000-line batch loop: batch 1 retains `480 KB` and batch 2 requests another `536 KB` (despite only needing `~56 KB`), pushing `m_VertexMemory` past `16 MB`.
+- **Cause**: Unrelated to server-side networking—this comes from two stock client rendering bugs combining even when total process RAM is only `~1.4 GB`:
+  1. **Multithreaded `16 MB` per-frame vertex queue cap & missing null check**: With `mat_queue_mode 2`, all dynamic geometry submitted in a frame (aliens, fire/acid/muzzle particles, beams, decals, UI) accumulates inside a fixed **`16 MB`** queued vertex buffer that does not flush mid-frame. If an extreme horde frame exhausts `16 MB`, vertex allocation returns null without a null check, crashing with `0xC0000005`. Single-threaded mode (`mat_queue_mode 0`) streams directly to the GPU ring buffer without the `16 MB` queue and handles allocation failures safely.
+  2. **`net_graph >= 2` end-of-frame over-allocation**: With `net_graph 2–5` and `net_graphshowlatency 1`, drawing more than `5000` latency graph segments at the end of a frame redundantly requests the full vertex count on each batch (`~1 MB` extra), frequently tipping the `16 MB` vertex queue over the edge.
 - **Workarounds (clients are VAC-protected—never patch client DLLs)**:
-  - **Most reliable (100% immune)**: Set **`mat_queue_mode 0`** (single-threaded rendering) to bypass `CMatQueuedRenderContext::m_VertexMemory` and the `LockMesh` `NULL`-pointer bug completely.
-  - **If keeping `mat_queue_mode 2` for higher FPS**: Set **`net_graph 0` or `1`** (or `net_graphshowlatency 0`) to skip `DrawLineSegments` and save `~1 MB` of queued vertex memory at frame end, and lower particle/decal density (note: in extreme hordes where 3D rendering alone exceeds `16 MB` in a single frame, `mat_queue_mode 2` can still hit the same `LockMesh` `NULL` bug in other particle/effect draw calls).
+  - **Most reliable (100% immune)**: Set **`mat_queue_mode 0`** (single-threaded rendering) to bypass the `16 MB` queued vertex pool completely.
+  - **If keeping `mat_queue_mode 2` for higher FPS**: Set **`net_graph 0` or `1`** (or `net_graphshowlatency 0`) to eliminate the end-of-frame over-allocation, and reduce particle/decal density (note that if raw 3D horde geometry alone exceeds `16 MB` in a single frame, `mat_queue_mode 2` can still crash in other effect draw calls).
 
 ### 4.5 Plugin Missing From `plugin_print`
 
 1. Verify `.vdf` is placed directly inside `<game>\addons\` (not inside `addons\srcds_timer_unlock\`).
-2. Verify the `.vdf` file path matches the game (`../left4dead2/addons/...` for L4D2; `addons/srcds_timer_unlock/...` for ASRD).
+2. Verify the `.vdf` path matches the game (`../left4dead2/addons/...` for L4D2; `addons/srcds_timer_unlock/...` for ASRD).
 3. Search console output for `Failed to load plugin`.
 
 ### 4.6 `SV` Still Stuck at 64 or ~667
@@ -136,9 +145,10 @@ Verified via binary disassembly of ASRD's `engine.dll` (server and Steam client 
 - Drops to `64` when minimized: run `配置srcds免电源节流.bat` as Administrator and choose `1`.
 - Plateaus around `~667` under load: set `Sleep1TargetUs=0` in `srcds_timer_unlock.ini`.
 
-### 4.7 Isolated External Players Report Loss Under Mega Hordes
+### 4.7 Isolated External Players Report Stalls or Loss During Hordes / Mission End
 
-Some restrictive campus networks or carrier-grade NATs block raw IPv4 fragments exceeding MTU. Lower `MaxDirectPacketSize` from `60000` to `1440` (or `0`) in `srcds_timer_unlock.ini` and restart the server.
+- Confirm v1.6 `DisableSplitQueue=1` and `AdaptiveSplitFallback=1` (default `AdaptiveFallbackMarginTicks=6`) are enabled in `srcds_timer_unlock.ini`—this automatically recovers dropped IPv4-fragmented packets within ~`0.1 s`.
+- If you prefer zero IPv4 fragmentation server-wide, set `MaxDirectPacketSize=1440` with `DisableSplitQueue=1` and restart.
 
 ### 4.8 Uninstall
 
