@@ -7,19 +7,13 @@
 ![Engine](https://img.shields.io/badge/Source%20Engine-VSP002%20%2F%20VSP003-E34F26?style=flat-square)
 ![Driver](https://img.shields.io/badge/Kernel%20Driver-None-2E8B57?style=flat-square)
 
-A zero-driver, zero-OS-modification native Valve Server Plugin (`v1.6`) for **32-bit Windows Source Engine SRCDS** (runs strictly in server memory without touching game disk files or clients; 100% VAC-safe). Drop a game preset into your server's `addons/` folder to unlock server FPS (`SV`) and stabilize 100-tick **Alien Swarm: Reactive Drop (ASRD)** horde play, paired with [配置srcds免电源节流.bat](../配置srcds免电源节流.bat) to prevent background throttling.
+A zero-driver, zero-OS-modification native Valve Server Plugin (`v1.6`) for **32-bit Windows Source Engine SRCDS**, built to solve these common pain points:
 
----
+- **Source server SV cap**: Windows 10 / 11 timer limits cap `srcds.exe` at `64 / 512 / 667 SV` and background power throttling drops minimized consoles back to `64`, while many admins prefer not to edit BCD, disable Windows 11 Memory Integrity, or install legacy kernel drivers.
+- **ASRD 100-tick horde networking bottlenecks**: In **Alien Swarm: Reactive Drop (ASRD)**, packets over `2400 B` trigger split queueing, 100-tick chunk collisions, and the client 1-chunk-per-frame receive bug (ping spikes and packet loss), while a few external NATs drop oversized direct UDP packets.
+- **Frequent ASRD server crashes**: Placing a Laser Mine or spawning the 9th entity listener with SourceMod `sdkhooks` triggers a cross-heap `0xC0000005` crash, and exceeding `65,534` peak snapshot allocations during 100-tick multi-player hordes crashes mapchanges with `CUtlRBTree overflow!`.
 
-## Problems Solved
-
-| Audience/Scenario | Common Pain Point | How This Tool Solves It |
-| :--- | :--- | :--- |
-| **Win10 / Win11 Source Admins** | Windows timer limits cap `srcds.exe` at `64 / 512 / 667 SV`, yet editing BCD, disabling HVCI, or installing legacy kernel drivers is undesirable | **In-Process Zero-Driver Unlock**: Requests `0.5 ms` timer resolution strictly inside `srcds.exe` and replaces core `Sleep(1)` waits to sustain **900–1000 SV**, reverting cleanly on exit |
-| **Win11 Background Hosting** | Minimizing or backgrounding the `srcds.exe` console causes Windows power throttling to revoke high-resolution timing and drop `SV` to `64` | **Process Exemption + Helper Script**: Disables per-process timer throttling inside the plugin and ships [配置srcds免电源节流.bat](../配置srcds免电源节流.bat) to exempt `srcds.exe` via `powercfg` |
-| **ASRD 100-Tick Horde Admins** | Packets above `2400 B` trigger split queueing, 100-tick chunk collisions, and the client 1-chunk-per-frame bug (ping spikes & loss), while some external NATs drop oversized direct UDP | **Direct Large Packets + v1.6 Adaptive Fallback**: Raises connected-player direct sends up to `60 KB` (keeping A2S at `1200 B`), removes split queueing, and auto-switches only affected external players to a queue-free `1200 B` recovery burst |
-| **ASRD + SourceMod Admins** | Placing a Laser Mine or spawning the 9th entity listener with `sdkhooks` loaded triggers a cross-heap `0xC0000005` server crash | **`sdkhooks` Cross-Heap Fix**: Pre-allocates 512 slots for the entity listener list inside the engine's `tier0` allocator, supporting both stock `server.dll` and proxied `_server_asrd.dll` |
-| **ASRD 100-Tick Multi-Player Admins** | Exceeding `65,534` peak snapshot allocations during heavy hordes crashes the server on mapchange with `CUtlRBTree overflow!` | **Mapchange Pool Overflow Fix**: Replaces the snapshot memory pool cleanup path on mapchange to lift the 16-bit red-black tree `65,534`-node cap |
+Drop a game preset into your server's `addons/` folder to apply fixes strictly in `srcds.exe` memory (no game disk or client changes; 100% VAC-safe), and pair with [配置srcds免电源节流.bat](../配置srcds免电源节流.bat) to prevent background throttling.
 
 ---
 
@@ -36,7 +30,7 @@ A zero-driver, zero-OS-modification native Valve Server Plugin (`v1.6`) for **32
 - **Per-Player Adaptive Recovery (`AdaptiveSplitFallback`)**: Tracks each player's unacknowledged packet count in real time—healthy links stay on direct large packets while any external route dropping oversized datagrams triggers a single queue-free `1200 B` recovery burst for that player alone.
 
 ### ASRD Crash Fixes & Self-Test / Build Kit
-- **Two Dedicated ASRD Stability Fixes**: Ships `FixSdkHooksEntityListeners` (eliminating `0xC0000005` cross-heap crashes on the 9th entity listener such as Laser Mines) and `FixPackedEntityPoolClear` (preventing mapchange `CUtlRBTree overflow!` crashes), both safely disabled by default for L4D2 and other games.
+- **Two Dedicated ASRD Stability Fixes**: Ships `FixSdkHooksEntityListeners` (pre-allocates 512 slots in the engine's `tier0` allocator across stock `server.dll` and proxied `_server_asrd.dll` to eliminate 9th-listener `0xC0000005` crashes) and `FixPackedEntityPoolClear` (lifts the 16-bit red-black tree `65,534`-node cap to stop mapchange `CUtlRBTree overflow!`), both safely disabled by default for L4D2 and other games.
 - **Throttling Helper & Timer Verifier**: Includes [配置srcds免电源节流.bat](../配置srcds免电源节流.bat), the offline `程序\SleepTest.exe` timer accuracy tester, and a reference 100-tick ASRD bandwidth & AI config.
 - **Full C++ Source & Standalone Test Pack**: Zero external runtime dependencies, complete C++ source with one-click MSVC build script `src\build.bat`, plus a standalone `v1.6/` test bundle with all v1.6 ASRD features pre-enabled.
 
