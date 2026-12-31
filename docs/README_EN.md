@@ -7,10 +7,10 @@
 ![Engine](https://img.shields.io/badge/Source%20Engine-VSP002%20%2F%20VSP003-E34F26?style=flat-square)
 ![Driver](https://img.shields.io/badge/Kernel%20Driver-None-2E8B57?style=flat-square)
 
-A zero-driver, zero-OS-modification native Valve Server Plugin (`v1.6`) for **32-bit Windows Source Engine SRCDS**, built to solve these common pain points:
+A zero-driver, zero-OS-modification native Valve Server Plugin (`v1.7`) for **32-bit Windows Source Engine SRCDS**, built to solve these common pain points:
 
 - **Source server SV cap**: Windows 10 / 11 timer limits cap `srcds.exe` at `64 / 512 / 667 SV` and background power throttling drops minimized consoles back to `64`, while many admins prefer not to edit BCD, disable Windows 11 Memory Integrity, or install legacy kernel drivers.
-- **ASRD 100-tick horde networking bottlenecks**: In **Alien Swarm: Reactive Drop (ASRD)**, packets over `2400 B` trigger split queueing, 100-tick chunk collisions, and the client 1-chunk-per-frame receive bug (ping spikes and packet loss), while a few external NATs drop oversized direct UDP packets.
+- **ASRD 100-tick horde networking bottlenecks & rate truncation**: In **Alien Swarm: Reactive Drop (ASRD)**, packets over `2400 B` trigger split queueing, 100-tick chunk collisions, and the client 1-chunk-per-frame receive bug (ping spikes and packet loss), while a few external NATs drop oversized direct UDP packets; meanwhile, stock `consistency.dll` forces `sv_maxupdaterate 100` down to `99.900002` (truncated to integer `99/s`, dropping 1 snapshot every second).
 - **Frequent ASRD server crashes**: Placing a Laser Mine or spawning the 9th entity listener with SourceMod `sdkhooks` triggers a cross-heap `0xC0000005` crash, and exceeding `65,534` peak snapshot allocations during 100-tick multi-player hordes crashes mapchanges with `CUtlRBTree overflow!`.
 
 Drop a game preset into your server's `addons/` folder to apply fixes strictly in `srcds.exe` memory (no game disk or client changes; 100% VAC-safe), and pair with [配置srcds免电源节流.bat](../配置srcds免电源节流.bat) to prevent background throttling.
@@ -24,15 +24,16 @@ Drop a game preset into your server's `addons/` folder to apply fixes strictly i
 - **Breaks the `Sleep(1)` Alignment Cap**: Replaces coarse `Sleep(1)` calls in core SRCDS modules with either a high-resolution waitable timer (lower CPU) or thread yield (`Sleep1TargetUs=0`, sustaining **900–1000 SV**).
 - **Single Binary for Multiple Games**: One statically linked DLL exports both `VSP002` (L4D1 / L4D2 / OrangeBox / Source 2013) and `VSP003` (ASRD / Portal 2 / CS:GO), working standalone or alongside Metamod/SourceMod.
 
-### ASRD 100-Tick Networking: Direct Large Packets & Adaptive Recovery (v1.6)
+### ASRD 100-Tick Networking: Direct Large Packets, Full Update Rate & Adaptive Recovery
 - **Direct Large-Packet Delivery (`MaxDirectPacketSize`)**: Raises the in-memory direct-send threshold for connected players up to `60 KB` (or a `1440 B` zero-IPv4-fragmentation MTU tier), bypassing `1200 B` splitting, `net_splitrate 2` queueing, and the client 1-chunk-per-frame bug while preserving standard `1200 B` A2S server queries.
 - **Queue-Free Splitting (`DisableSplitQueue`)**: Removes deferred split-packet queueing so all `1200 B` chunks transmit immediately in strict FIFO order, preventing 100-tick split collisions.
 - **Per-Player Adaptive Recovery (`AdaptiveSplitFallback`)**: Tracks each player's unacknowledged packet count in real time—healthy links stay on direct large packets while any external route dropping oversized datagrams triggers a single queue-free `1200 B` recovery burst for that player alone.
+- **`sv_maxupdaterate 100` Truncation Fix (`FixMaxUpdateRateClamp`)**: Stops stock `consistency.dll`'s global callback from multiplying `sv_maxupdaterate` by `0.999` (`100` → `99.900002`, truncated by the engine to integer `99/s` while also clamping `sv_minupdaterate`), restoring full **100 snapshots/s**.
 
 ### ASRD Crash Fixes & Self-Test / Build Kit
-- **Two Dedicated ASRD Stability Fixes**: Ships `FixSdkHooksEntityListeners` (pre-allocates 512 slots in the engine's `tier0` allocator across stock `server.dll` and proxied `_server_asrd.dll` to eliminate 9th-listener `0xC0000005` crashes) and `FixPackedEntityPoolClear` (lifts the 16-bit red-black tree `65,534`-node cap to stop mapchange `CUtlRBTree overflow!`), both safely disabled by default for L4D2 and other games.
+- **Two Dedicated ASRD Stability Fixes**: Ships `FixSdkHooksEntityListeners` (pre-allocates 512 slots in the engine's `tier0` memory pool across stock `server.dll`, proxied `_server_asrd.dll`, and custom-compiled `server.dll` builds to eliminate 9th-listener `0xC0000005` crashes) and `FixPackedEntityPoolClear` (lifts the 16-bit red-black tree `65,534`-node cap to stop mapchange `CUtlRBTree overflow!`), both safely disabled by default for L4D2 and other games.
 - **Throttling Helper & Timer Verifier**: Includes [配置srcds免电源节流.bat](../配置srcds免电源节流.bat), the offline `程序\SleepTest.exe` timer accuracy tester, and a reference 100-tick ASRD bandwidth & AI config.
-- **Full C++ Source & Standalone Test Pack**: Zero external runtime dependencies, complete C++ source with one-click MSVC build script `src\build.bat`, plus a standalone `v1.6/` test bundle with all v1.6 ASRD features pre-enabled.
+- **Full C++ Source & One-Click Build**: Zero external runtime dependencies, complete C++ source with one-click MSVC build script `src\build.bat`, and ready-to-drop prebuilt binaries in `presets/`.
 
 ---
 
@@ -52,7 +53,7 @@ Drop a game preset into your server's `addons/` folder to apply fixes strictly i
 
 1. **Copy a preset into your server**:
    - **L4D2**: Merge `presets/left4dead2/addons/` into your server's `left4dead2/addons/`.
-   - **ASRD (100-tick horde)**: Merge `v1.6/presets/reactivedrop/addons/` (pre-enabled with v1.6 queue-free splitting and adaptive recovery) or `presets/reactivedrop/addons/` into `reactivedrop/addons/`, and apply reference CVars from `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg` to your `server.cfg`.
+   - **ASRD (100-tick horde)**: Merge `presets/reactivedrop/addons/` (pre-enabled with direct large-packet sending, queue-free splitting, adaptive recovery, full 100/s update rate fix, and both crash fixes) into `reactivedrop/addons/`, and apply reference CVars from `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg` to your `server.cfg`.
 2. **(Recommended) Exempt from background throttling**: Run [配置srcds免电源节流.bat](../配置srcds免电源节流.bat) as Administrator, choose `1`, and drop in `srcds.exe` or your server root folder.
 3. **Start & verify**: Launch `srcds.exe` and run `plugin_print` in console (or inspect `addons/srcds_timer_unlock/srcds_timer_unlock.log`) to confirm `Loaded OK`.
 
@@ -70,13 +71,13 @@ srcds-timer-unlock/
 │   ├── 使用教程.md                                # Detailed User Guide & Troubleshooting (ZH)
 │   └── USER_GUIDE.md                             # Detailed User Guide & Troubleshooting (EN)
 ├── 配置srcds免电源节流.bat                        # Windows native powercfg throttling exemption helper
-├── presets/                                      # Ready-to-drop standard presets (v1.6 DLL)
+├── presets/                                      # Ready-to-drop standard presets (v1.7 DLL)
 │   ├── left4dead2/addons/                        # L4D2 preset (VSP002, ASRD-only fixes off)
 │   │   ├── srcds_timer_unlock.vdf
 │   │   └── srcds_timer_unlock/
 │   │       ├── srcds_timer_unlock.dll
 │   │       └── srcds_timer_unlock.ini
-│   └── reactivedrop/                             # Standard ASRD preset (VSP003, direct-UDP & crash fixes)
+│   └── reactivedrop/                             # Standard ASRD preset (VSP003, networking & crash fixes on)
 │       ├── addons/
 │       │   ├── srcds_timer_unlock.vdf
 │       │   └── srcds_timer_unlock/
@@ -84,14 +85,10 @@ srcds-timer-unlock/
 │       │       └── srcds_timer_unlock.ini
 │       └── cfg/
 │           └── asrd_100tick_horde_sample.cfg     # Reference 100-tick bandwidth & horde AI CVars
-├── v1.6/                                         # Standalone v1.6 test bundle (ASRD preset enables v1.6 adaptive opts)
-│   ├── presets/                                  # Standalone left4dead2 / reactivedrop preset copies
-│   ├── src/                                      # Standalone source & build.bat (outputs to v1.6/presets/ only)
-│   └── v1.6_测试说明.md                           # Standalone v1.6 testing notes (ZH)
 ├── 程序/
 │   └── SleepTest.exe                             # Sleep(1) timer accuracy self-test (x86)
 └── src/                                          # Full C++ sources & build script
-    ├── srcds_timer_unlock.cpp                    # VSP002/003 plugin source (v1.6)
+    ├── srcds_timer_unlock.cpp                    # VSP002/003 plugin source (v1.7)
     ├── SleepTest.cpp                             # Self-test utility source
     └── build.bat                                 # One-click MSVC x86 build script
 ```
@@ -106,7 +103,4 @@ srcds-timer-unlock/
 
 :: Rebuild plugin DLL and SleepTest.exe with MSVC x86 (outputs directly to presets\ and 程序\)
 src\build.bat
-
-:: Rebuild standalone v1.6 test bundle only (outputs to v1.6\presets\ without touching root presets\)
-v1.6\src\build.bat
 ```

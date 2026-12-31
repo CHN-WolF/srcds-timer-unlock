@@ -708,13 +708,10 @@ static UtlVectorRaw* FindAsrdEntityListenersVec() {
     MODULEENTRY32W me = {};
     me.dwSize = sizeof(me);
 
-    static const uint8_t kHead2[10] = {
-        0x33, 0xC0, 0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56, 0x8B, 0x35
-    };
-    static const uint8_t kMid[20] = {
-        0x85, 0xC9, 0x7E, 0x16, 0x39, 0x1C, 0x86, 0x74, 0x09,
-        0x3E, 0x3E, 0x40, 0x3B, 0xC1, 0x7C, 0xF4, 0xEB, 0x08, 0x85, 0xC0
-    };
+    static const uint8_t kMid1[6] = { 0x33, 0xC0, 0x53, 0x8B, 0x5C, 0x24 };
+    static const uint8_t kMid2[3] = { 0x56, 0x8B, 0x35 };
+    static const uint8_t kMid3[3] = { 0x85, 0xC9, 0x7E };
+    static const uint8_t kGrowTail[3] = { 0x85, 0xC0, 0x78 };
 
     UtlVectorRaw* foundVec = nullptr;
     int matchCount = 0;
@@ -742,21 +739,53 @@ static UtlVectorRaw* FindAsrdEntityListenersVec() {
             for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s, ++sec) {
                 if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
                 size_t sz = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
-                if (sz < 0x34) continue;
+                if (sz < 0x64) continue;
                 uint8_t* start = base + sec->VirtualAddress;
-                size_t limit = sz - 0x34;
+                size_t limit = sz - 0x64;
                 for (size_t i = 0; i <= limit; ++i) {
                     if (start[i] == 0x8B && start[i + 1] == 0x0D &&
-                        std::memcmp(start + i + 6, kHead2, sizeof(kHead2)) == 0 &&
-                        std::memcmp(start + i + 20, kMid, sizeof(kMid)) == 0 &&
-                        start[i + 46] == 0x8B && start[i + 47] == 0x15) {
-                        uint32_t addrSize = 0, addrMem = 0, addrAlloc = 0;
+                        std::memcmp(start + i + 6, kMid1, sizeof(kMid1)) == 0 &&
+                        (start[i + 12] == 0x08 || start[i + 12] == 0x0C) &&
+                        std::memcmp(start + i + 13, kMid2, sizeof(kMid2)) == 0 &&
+                        std::memcmp(start + i + 20, kMid3, sizeof(kMid3)) == 0) {
+                        uint32_t addrSize = 0, addrMem = 0;
                         std::memcpy(&addrSize, start + i + 2, 4);
                         std::memcpy(&addrMem, start + i + 16, 4);
-                        std::memcpy(&addrAlloc, start + i + 48, 4);
-                        if (addrAlloc == addrMem + 4 &&
-                            addrSize == addrMem + 12 &&
-                            addrMem >= imgStart && addrMem + sizeof(UtlVectorRaw) <= imgEnd) {
+                        if (addrSize != addrMem + 12 ||
+                            addrMem < imgStart ||
+                            addrMem + sizeof(UtlVectorRaw) > imgEnd) {
+                            continue;
+                        }
+                        const uint32_t expectedAlloc = addrMem + 4;
+                        const uint32_t expectedGrow = addrMem + 8;
+                        bool hasLoopCmp = false;
+                        bool hasAllocLoad = false;
+                        bool hasGrowLoad = false;
+                        for (size_t j = 23; j <= 84; ++j) {
+                            if (!hasLoopCmp &&
+                                start[i + j] == 0x39 && start[i + j + 1] == 0x1C && start[i + j + 2] == 0x86) {
+                                hasLoopCmp = true;
+                            }
+                            if (!hasAllocLoad &&
+                                start[i + j] == 0x8B && start[i + j + 1] == 0x15) {
+                                uint32_t candAlloc = 0;
+                                std::memcpy(&candAlloc, start + i + j + 2, 4);
+                                if (candAlloc == expectedAlloc) {
+                                    hasAllocLoad = true;
+                                }
+                            }
+                            if (!hasGrowLoad &&
+                                start[i + j] == 0xA1 &&
+                                std::memcmp(start + i + j + 5, kGrowTail, sizeof(kGrowTail)) == 0 &&
+                                start[i + j + 9] == 0x6A && start[i + j + 10] == 0x04) {
+                                uint32_t candGrow = 0;
+                                std::memcpy(&candGrow, start + i + j + 1, 4);
+                                if (candGrow == expectedGrow) {
+                                    hasGrowLoad = true;
+                                }
+                            }
+                        }
+                        if (hasLoopCmp && hasAllocLoad && hasGrowLoad) {
                             foundVec = reinterpret_cast<UtlVectorRaw*>(static_cast<uintptr_t>(addrMem));
                             ++matchCount;
                         }
@@ -1119,6 +1148,222 @@ static void RemovePackedEntityPoolFix() {
 }
 
 // ---------------------------------------------------------------------------
+// Optional ASRD consistency.dll sv_maxupdaterate 0.999x Truncation Fix
+// Official ASRD bin/consistency.dll registers a global ICvar change callback
+// that intercepts sv_maxupdaterate / sv_minupdaterate / sv_maxcmdrate /
+// sv_mincmdrate whenever server tickrate is in [60, 100] and forces:
+//   sv_maxupdaterate = (float)((double)tickrate * 0.999)
+// At -tickrate 100 this writes 99.900002f (0x42C7CCCD), which ConVar truncates
+// via cvttss2si to integer m_nValue = 99 (and clamps sv_minupdaterate to 99).
+// Because engine.dll!CGameClient::SetUpdateRate reads integer m_nValue (99),
+// every client's snapshot interval becomes 1/99 = 10.101ms instead of 10.0ms,
+// dropping 1 snapshot every ~1 second on a 100-tick server (and 59/s on 60-tick).
+//
+// In-memory patch in consistency.dll:
+//   1. NOPs the 8-byte `mulsd xmm0, [0.999]` so cap = (float)tickrate (100.0f).
+//   2. Changes `jb +0x0E` (0x72) to `jbe +0x0E` (0x76) so values <= tickrate
+//      (e.g. "100") stay untouched as exact integer strings while values > tickrate
+//      are still clamped cleanly to tickrate.
+//   3. If consistency.dll::Init() already truncated sv_maxupdaterate before VSP
+//      loaded (e.g. 59.939999 on 60-tick or 99.900002 on hot-load), immediately
+//      restores the clean integer value via VEngineCvar007.
+// Restored cleanly on Unload() / DLL_PROCESS_DETACH.
+// ---------------------------------------------------------------------------
+typedef void* (__thiscall* ICvarFindVarFn)(void* pThis, const char* pVarName);
+typedef void  (__thiscall* IConVarSetIntFn)(void* pThis, int nValue);
+
+static constexpr size_t kConsRateSigSize = 65;
+static constexpr uint64_t kDouble0999Bits = 0x3FEFF7CED916872BULL;
+
+static uint8_t* g_maxUpdateRateMulsdAddr = nullptr;
+static uint8_t  g_maxUpdateRateOrigMulsd[8] = {};
+static uint8_t* g_maxUpdateRateJccAddr = nullptr;
+static uint8_t  g_maxUpdateRateOrigJcc = 0;
+static bool     g_maxUpdateRatePatched = false;
+
+static bool TryRestoreClampedMaxUpdateRate(int* outRestoredInt) {
+    if (outRestoredInt) *outRestoredInt = 0;
+
+    HMODULE hVstdlib = GetModuleHandleA("vstdlib.dll");
+    if (!hVstdlib) return false;
+    auto createIface = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(hVstdlib, "CreateInterface"));
+    if (!createIface) return false;
+
+    void* pCvar = createIface("VEngineCvar007", nullptr);
+    if (!pCvar) return false;
+
+    void** cvarVtable = *reinterpret_cast<void***>(pCvar);
+    if (!cvarVtable || !cvarVtable[16]) return false;
+
+    auto fnFindVar = reinterpret_cast<ICvarFindVarFn>(cvarVtable[16]); // +0x40 = ICvar::FindVar
+    auto* pVar = reinterpret_cast<uint8_t*>(fnFindVar(pCvar, "sv_maxupdaterate"));
+    if (!pVar) return false;
+
+    // Verify ConVar layout (+0x0C = m_pszName, +0x18 = IConVar, +0x1C = m_pParent == self)
+    uint8_t* pParent = *reinterpret_cast<uint8_t**>(pVar + 0x1C);
+    const char* pszName = *reinterpret_cast<const char**>(pVar + 0x0C);
+    if (pParent != pVar || !pszName || std::strcmp(pszName, "sv_maxupdaterate") != 0) {
+        return false;
+    }
+
+    const float fVal = *reinterpret_cast<const float*>(pVar + 0x2C);
+    const int nVal = *reinterpret_cast<const int*>(pVar + 0x30);
+    if (nVal < 59 || nVal >= 100) return false;
+
+    const int targetInt = nVal + 1;
+    const float expectedClamped = static_cast<float>(static_cast<double>(targetInt) * 0.999);
+    float diff = fVal - expectedClamped;
+    if (diff < 0.0f) diff = -diff;
+    if (fVal <= static_cast<float>(nVal) || diff > 0.002f) {
+        return false;
+    }
+
+    void* pIConVar = pVar + 0x18;
+    void** iconvarVtable = *reinterpret_cast<void***>(pIConVar);
+    if (!iconvarVtable || !iconvarVtable[1]) return false;
+
+    auto fnSetInt = reinterpret_cast<IConVarSetIntFn>(iconvarVtable[1]); // +0x04 = IConVar::SetValue(int)
+    fnSetInt(pIConVar, targetInt);
+    if (outRestoredInt) *outRestoredInt = targetInt;
+    return true;
+}
+
+static bool InstallMaxUpdateRateClampFix(char* statusBuf, size_t statusBufSize) {
+    if (g_maxUpdateRatePatched) {
+        if (statusBuf && statusBufSize) {
+            std::snprintf(statusBuf, statusBufSize, "AlreadyOK(0x%08lX)",
+                static_cast<unsigned long>(reinterpret_cast<uintptr_t>(g_maxUpdateRateMulsdAddr)));
+        }
+        return true;
+    }
+
+    HMODULE hCons = GetModuleHandleA("consistency.dll");
+    if (!hCons) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "NoConsistencyDll");
+        return false;
+    }
+
+    auto base = reinterpret_cast<uint8_t*>(hCons);
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    uintptr_t imgStart = reinterpret_cast<uintptr_t>(base);
+    uintptr_t imgEnd = imgStart + nt->OptionalHeader.SizeOfImage;
+
+    static const uint8_t kHead[19] = {
+        0x8B, 0x45, 0xE8,                   // mov eax, [ebp-18h]
+        0x66, 0x0F, 0x6E, 0xC7,             // movd xmm0, edi (tickrate)
+        0xF3, 0x0F, 0xE6, 0xC0,             // cvtdq2pd xmm0, xmm0
+        0x83, 0x78, 0x30, 0x14,             // cmp dword ptr [eax+30h], 14h
+        0xF2, 0x0F, 0x59, 0x05              // mulsd xmm0, qword ptr [addrDouble]
+    };
+    static const uint8_t kTail[42] = {
+        0x66, 0x0F, 0x5A, 0xC8,             // cvtpd2ps xmm1, xmm0
+        0xF3, 0x0F, 0x11, 0x4D, 0xF0,       // movss [ebp-10h], xmm1
+        0x7D, 0x0F,                         // jge +0x0F
+        0x8B, 0x4D, 0xE4,                   // mov ecx, [ebp-1Ch]
+        0x6A, 0x14,                         // push 14h
+        0x8B, 0x01,                         // mov eax, [ecx]
+        0xFF, 0x50, 0x04,                   // call dword ptr [eax+4]
+        0xF3, 0x0F, 0x10, 0x4D, 0xF0,       // movss xmm1, [ebp-10h]
+        0x8B, 0x45, 0xE0,                   // mov eax, [ebp-20h]
+        0x66, 0x0F, 0x6E, 0x40, 0x30,       // movd xmm0, dword ptr [eax+30h]
+        0x0F, 0x5B, 0xC0,                   // cvtdq2ps xmm0, xmm0
+        0x0F, 0x2F, 0xC1,                   // comiss xmm0, xmm1
+        0x72, 0x0E                          // jb +0x0E
+    };
+
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    uint8_t* found = nullptr;
+    int matchCount = 0;
+
+    for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s, ++sec) {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        size_t sz = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (sz < kConsRateSigSize) continue;
+        uint8_t* start = base + sec->VirtualAddress;
+        size_t limit = sz - kConsRateSigSize;
+        for (size_t i = 0; i <= limit; ++i) {
+            if (start[i] == 0x8B &&
+                std::memcmp(start + i, kHead, sizeof(kHead)) == 0 &&
+                std::memcmp(start + i + 23, kTail, sizeof(kTail)) == 0) {
+                uint32_t addrDouble = 0;
+                std::memcpy(&addrDouble, start + i + 19, 4);
+                if (addrDouble >= imgStart && addrDouble + sizeof(uint64_t) <= imgEnd) {
+                    uint64_t bits = 0;
+                    std::memcpy(&bits, reinterpret_cast<const void*>(static_cast<uintptr_t>(addrDouble)), sizeof(bits));
+                    if (bits == kDouble0999Bits) {
+                        found = start + i;
+                        ++matchCount;
+                    }
+                }
+            }
+        }
+    }
+
+    if (matchCount != 1 || !found) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "SigNotFound");
+        return false;
+    }
+
+    uint8_t* mulsdAddr = found + 15; // 8-byte mulsd xmm0, [0.999]
+    uint8_t* jccAddr = found + 63;   // 0x72 (jb +0x0E) -> 0x76 (jbe +0x0E)
+    constexpr size_t kPatchSpan = 49; // [found + 15 .. found + 63]
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(mulsdAddr, kPatchSpan, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "ProtectFailed");
+        return false;
+    }
+
+    std::memcpy(g_maxUpdateRateOrigMulsd, mulsdAddr, 8);
+    g_maxUpdateRateOrigJcc = *jccAddr;
+    std::memset(mulsdAddr, 0x90, 8);
+    *jccAddr = 0x76;
+
+    DWORD dummy = 0;
+    VirtualProtect(mulsdAddr, kPatchSpan, oldProt, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), mulsdAddr, kPatchSpan);
+
+    g_maxUpdateRateMulsdAddr = mulsdAddr;
+    g_maxUpdateRateJccAddr = jccAddr;
+    g_maxUpdateRatePatched = true;
+
+    int restoredVal = 0;
+    if (TryRestoreClampedMaxUpdateRate(&restoredVal) && restoredVal > 0) {
+        if (statusBuf && statusBufSize) {
+            std::snprintf(statusBuf, statusBufSize, "OK(Patched@0x%08lX,Restored=%d)",
+                static_cast<unsigned long>(reinterpret_cast<uintptr_t>(mulsdAddr)),
+                restoredVal);
+        }
+    } else {
+        if (statusBuf && statusBufSize) {
+            std::snprintf(statusBuf, statusBufSize, "OK(Patched@0x%08lX)",
+                static_cast<unsigned long>(reinterpret_cast<uintptr_t>(mulsdAddr)));
+        }
+    }
+    return true;
+}
+
+static void RemoveMaxUpdateRateClampFix() {
+    if (!g_maxUpdateRatePatched || !g_maxUpdateRateMulsdAddr || !g_maxUpdateRateJccAddr) return;
+    constexpr size_t kPatchSpan = 49;
+    DWORD oldProt = 0;
+    if (VirtualProtect(g_maxUpdateRateMulsdAddr, kPatchSpan, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        std::memcpy(g_maxUpdateRateMulsdAddr, g_maxUpdateRateOrigMulsd, 8);
+        *g_maxUpdateRateJccAddr = g_maxUpdateRateOrigJcc;
+        DWORD dummy = 0;
+        VirtualProtect(g_maxUpdateRateMulsdAddr, kPatchSpan, oldProt, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), g_maxUpdateRateMulsdAddr, kPatchSpan);
+    }
+    g_maxUpdateRatePatched = false;
+    g_maxUpdateRateMulsdAddr = nullptr;
+    g_maxUpdateRateJccAddr = nullptr;
+}
+
+// ---------------------------------------------------------------------------
 // Shared Core Implementation (used by both VSP 002 and VSP 003 shims)
 // ---------------------------------------------------------------------------
 class CTimerUnlockCore {
@@ -1142,6 +1387,7 @@ public:
         , m_logLargePacketMinBytes(0)
         , m_fixEntityListeners(0)
         , m_fixPackedEntityPool(0)
+        , m_fixMaxUpdateRateClamp(0)
         , m_logToConsole(1)
         , m_logToFile(1)
         , m_active(0)
@@ -1255,11 +1501,18 @@ public:
             std::snprintf(poolFixStatus, sizeof(poolFixStatus), "Off");
         }
 
-        char msg[1280];
+        char rateFixStatus[128];
+        if (m_fixMaxUpdateRateClamp != 0) {
+            InstallMaxUpdateRateClampFix(rateFixStatus, sizeof(rateFixStatus));
+        } else {
+            std::snprintf(rateFixStatus, sizeof(rateFixStatus), "Off");
+        }
+
+        char msg[1408];
         if (stSet >= 0) {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s\n",
+                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s | FixMaxUpdateRate=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 GetCurrentProcessId(),
                 desired / 10000.0,
@@ -1275,11 +1528,12 @@ public:
                 netPatchStatus,
                 splitQueueStatus,
                 entFixStatus,
-                poolFixStatus);
+                poolFixStatus,
+                rateFixStatus);
         } else {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s\n",
+                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s | FixMaxUpdateRate=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 static_cast<unsigned long>(stSet),
                 m_highResSleep1 ? "On" : "Off",
@@ -1288,7 +1542,8 @@ public:
                 netPatchStatus,
                 splitQueueStatus,
                 entFixStatus,
-                poolFixStatus);
+                poolFixStatus,
+                rateFixStatus);
         }
 
         LogMessage(msg, true);
@@ -1296,6 +1551,7 @@ public:
     }
 
     void Unload() {
+        RemoveMaxUpdateRateClampFix();
         RemovePackedEntityPoolFix();
         RemoveNetDirectPatch();
         RemoveDisableSplitQueuePatch();
@@ -1317,7 +1573,7 @@ public:
     }
 
     const char* GetDescription() const {
-        return "SRCDS Per-Process Timer Unlock v1.6 (Zero-Driver, VSP002/003)";
+        return "SRCDS Per-Process Timer Unlock v1.7 (Zero-Driver, VSP002/003)";
     }
 
     void LogExternal(const char* text) {
@@ -1332,6 +1588,16 @@ public:
                 char msg[256];
                 std::snprintf(msg, sizeof(msg),
                     "[srcds_timer_unlock] %s FixEntityListeners=%s\n",
+                    phase ? phase : "Map", status);
+                LogMessage(msg, false);
+            }
+        }
+        if (m_fixMaxUpdateRateClamp != 0 && !g_maxUpdateRatePatched && GetModuleHandleA("consistency.dll") != nullptr) {
+            char status[128];
+            if (InstallMaxUpdateRateClampFix(status, sizeof(status))) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                    "[srcds_timer_unlock] %s FixMaxUpdateRate=%s\n",
                     phase ? phase : "Map", status);
                 LogMessage(msg, false);
             }
@@ -1411,6 +1677,7 @@ private:
         m_logLargePacketMinBytes = static_cast<int>(GetPrivateProfileIntA("TimerUnlock", "LogLargePacketMinBytes", 0, m_iniPath));
         m_fixEntityListeners = GetPrivateProfileIntA("TimerUnlock", "FixSdkHooksEntityListeners", 0, m_iniPath);
         m_fixPackedEntityPool = GetPrivateProfileIntA("TimerUnlock", "FixPackedEntityPoolClear", 0, m_iniPath);
+        m_fixMaxUpdateRateClamp = GetPrivateProfileIntA("TimerUnlock", "FixMaxUpdateRateClamp", 0, m_iniPath);
         m_logToConsole = GetPrivateProfileIntA("TimerUnlock", "LogToConsole", 1, m_iniPath);
         m_logToFile = GetPrivateProfileIntA("TimerUnlock", "LogToFile", 1, m_iniPath);
     }
@@ -1499,6 +1766,7 @@ private:
     int m_logLargePacketMinBytes;
     int m_fixEntityListeners;
     int m_fixPackedEntityPool;
+    int m_fixMaxUpdateRateClamp;
     int m_logToConsole;
     int m_logToFile;
     volatile LONG m_active;
@@ -1616,6 +1884,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         CleanupThreadWaitableTimer();
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         if (lpReserved == nullptr) {
+            RemoveMaxUpdateRateClampFix();
             RemovePackedEntityPoolFix();
             RemoveNetDirectPatch();
             RemoveDisableSplitQueuePatch();

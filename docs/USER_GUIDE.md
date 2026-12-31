@@ -21,7 +21,7 @@ This guide is written for **32-bit Source Engine SRCDS admins (L4D2, ASRD, and c
   > L4D2 requires the relative path `"../left4dead2/addons/srcds_timer_unlock/srcds_timer_unlock"` in `.vdf`. Always use the `.vdf` from `presets\left4dead2\` rather than the ASRD preset.
 
 - **Alien Swarm: Reactive Drop (`VSP003`)**:
-  1. Recommended: merge `v1.6\presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with timer unlock, direct large-packet sending, `DisableSplitQueue=1`, `AdaptiveSplitFallback=1`, and both crash fixes pre-enabled). The root `presets\reactivedrop\addons\` bundle uses the same v1.6 DLL—simply add `DisableSplitQueue=1` and `AdaptiveSplitFallback=1` to `.ini` if you deploy from root `presets\`.
+  1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with timer unlock, direct large-packet sending, `DisableSplitQueue=1`, `AdaptiveSplitFallback=1`, `FixMaxUpdateRateClamp=1`, and both crash fixes pre-enabled).
   2. Merge the network and AI CVars from `presets\reactivedrop\cfg\asrd_100tick_horde_sample.cfg` into `reactivedrop\cfg\server.cfg` (back up your original `server.cfg` first).
 
 - **Other 32-bit Source Engine Servers (L4D1 / Portal 2 / CS:GO / TF2 / CS:S)**:
@@ -49,12 +49,13 @@ This guide is written for **32-bit Source Engine SRCDS admins (L4D2, ASRD, and c
 | `ReassertIntervalMs` | `5000` | `5000` | Interval (ms) to re-assert timer resolution in case another component resets it back to 1 ms (`0` = off) |
 | `HighPriority` | `0` | `0` | `1` = raise `srcds.exe` to high process priority. **Keep `0` if you host and play on the same PC** so the server does not starve your game client |
 | `MaxDirectPacketSize` | `0` | `60000` | **ASRD-only direct-send packet ceiling** (bytes, `1200`–`65000`, `0` = off). See the 3 modes below |
-| `DisableSplitQueue` | `0` | `1` | **ASRD-only (v1.6)**: `1` = remove split-packet queue deferral so all `1200 B` chunks send immediately in FIFO order, preventing 100-tick split collisions |
-| `AdaptiveSplitFallback` | `0` | `1` | **ASRD-only (v1.6)**: `1` = enable per-player adaptive split recovery (best paired with `MaxDirectPacketSize > 0` and `DisableSplitQueue=1`); uses direct large packets normally and switches only affected players to a queue-free `1200 B` recovery burst on drop |
-| `AdaptiveFallbackMarginTicks` | `6` | `6` | **ASRD-only (v1.6)**: Extra unacknowledged packet margin before triggering adaptive fallback (`3`–`64`, default `6`). Lower = faster recovery; higher = fewer false triggers on jittery links |
-| `LogLargePacketMinBytes` | `0` | `0` | **ASRD-only diagnostic (v1.6)**: Active only when `AdaptiveSplitFallback=1`. Set to a non-zero byte threshold (e.g. `1440` or `2000`) to log large outgoing packets and new peaks; `0` = off |
-| `FixSdkHooksEntityListeners` | `0` | `1` | **ASRD-only `sdkhooks` cross-heap crash fix** (`1` = on, `0` = off): pre-allocates 512 slots for the entity listener list inside the engine's `tier0` allocator; supports both stock `server.dll` and proxied `_server_asrd.dll` |
+| `DisableSplitQueue` | `0` | `1` | **ASRD-only**: `1` = remove split-packet queue deferral so all `1200 B` chunks send immediately in FIFO order, preventing 100-tick split collisions |
+| `AdaptiveSplitFallback` | `0` | `1` | **ASRD-only**: `1` = enable per-player adaptive split recovery (best paired with `MaxDirectPacketSize > 0` and `DisableSplitQueue=1`); uses direct large packets normally and switches only affected players to a queue-free `1200 B` recovery burst on drop |
+| `AdaptiveFallbackMarginTicks` | `6` | `6` | **ASRD-only**: Extra unacknowledged packet margin before triggering adaptive fallback (`3`–`64`, default `6`). Lower = faster recovery; higher = fewer false triggers on jittery links |
+| `LogLargePacketMinBytes` | `0` | `0` | **ASRD-only diagnostic**: Active only when `AdaptiveSplitFallback=1`. Set to a non-zero byte threshold (e.g. `1440` or `2000`) to log large outgoing packets and new peaks; `0` = off |
+| `FixSdkHooksEntityListeners` | `0` | `1` | **ASRD-only `sdkhooks` cross-heap crash fix** (`1` = on, `0` = off): pre-allocates 512 slots for the entity listener list inside the engine's `tier0` memory pool; supports stock `server.dll`, proxied `_server_asrd.dll`, and custom-compiled `server.dll` |
 | `FixPackedEntityPoolClear` | `0` | `1` | **ASRD-only mapchange `CUtlRBTree overflow!` fix** (`1` = on, `0` = off): replaces snapshot pool cleanup on mapchange, lifting the 16-bit RBTree `65,534`-node cap |
+| `FixMaxUpdateRateClamp` | `0` | `1` | **ASRD-only `sv_maxupdaterate` truncation fix** (`1` = on, `0` = off): stops `consistency.dll` from multiplying `sv_maxupdaterate` by `0.999` (`100` → `99.900002`, truncated to integer `99` snapshots/s), restoring full `100` (or `60`) snapshots/s |
 | `LogToConsole` | `1` | `1` | Print load/unload and diagnostic messages to the SRCDS console |
 | `LogToFile` | `1` | `1` | Write logs to `srcds_timer_unlock.log` in the plugin folder |
 
@@ -64,7 +65,7 @@ Edit `srcds_timer_unlock.ini` and restart the server to apply:
 
 | Value | Mode | Behavior & Best Fit |
 | ---: | :--- | :--- |
-| `60000` | **Full Direct Large-Packet UDP (ASRD Recommended)** | Sends compressed snapshots up to `60 KB` as a single UDP packet, bypassing split queueing and the client 1-chunk-per-frame bug. Pair with v1.6 `DisableSplitQueue=1` + `AdaptiveSplitFallback=1` for both peak smoothness and automatic external drop recovery |
+| `60000` | **Full Direct Large-Packet UDP (ASRD Recommended)** | Sends compressed snapshots up to `60 KB` as a single UDP packet, bypassing split queueing and the client 1-chunk-per-frame bug. Pair with `DisableSplitQueue=1` + `AdaptiveSplitFallback=1` for both peak smoothness and automatic external drop recovery |
 | `1440` | **Zero-IPv4-Fragmentation Safe MTU** | Sends `1201–1440 B` packets directly (within PPPoE `1464 B` payload MTU) and splits larger packets into `1200 B` chunks. Best paired with `DisableSplitQueue=1` if external routes strictly block IPv4 fragments |
 | `0` | **Disabled (Stock `1200 B`)** | Leaves packet sending untouched (default for L4D2 and all other games). If using `0` on ASRD, keep `net_splitpacket_maxrate <= 144000–180000` to avoid overflowing clients' receive buffers |
 
@@ -86,8 +87,8 @@ Loaded as a standard Valve Server Plugin (VSP), `srcds_timer_unlock` applies its
 
 1. **Direct Large-Packet Delivery (`MaxDirectPacketSize=60000`)**:
    Stock clients already allocate a **`96 KB`** receive buffer for complete compressed UDP packets and process them directly—**never entering the split-packet code path**. By raising the in-memory direct-send threshold for connected players to `60 KB`, horde snapshots arrive as a single compressed packet, bypassing `1200 B` splitting, the `2400 B` queue bottleneck, and the client 1-chunk-per-frame bug—staying smooth with zero `choke` even at `5000 B+` packets. Connectionless server-browser queries (A2S / Steam Master) stay on standard `1200 B` splitting.
-2. **v1.6 Queue-Free Splitting + Adaptive External Drop Recovery (`DisableSplitQueue=1` + `AdaptiveSplitFallback=1`)**:
-   A few restrictive ISPs, routers, or carrier NATs drop oversized IPv4-fragmented UDP packets (such as during mission completion or extreme horde spikes), causing ~`1.5 s` stalls. v1.6 resolves this in two coordinated steps:
+2. **Queue-Free Splitting + Adaptive External Drop Recovery (`DisableSplitQueue=1` + `AdaptiveSplitFallback=1`)**:
+   A few restrictive ISPs, routers, or carrier NATs drop oversized IPv4-fragmented UDP packets (such as during mission completion or extreme horde spikes), causing ~`1.5 s` stalls. The plugin resolves this in two coordinated steps:
    - **Remove Split-Packet Queue Deferral**: All `1200 B` chunks fire back-to-back in strict FIFO order whenever splitting is used, eliminating 100-tick chunk collisions.
    - **Per-Player Adaptive Fallback**: Continuously tracks each player's unacknowledged packet count and average latency. **On healthy connections, everyone stays on full direct large packets; if one player's unacknowledged packets suddenly spike (indicating a dropped large packet), only that player receives a queue-free `1200 B` split burst** (with a brief per-client cooldown to protect reassembly), cutting `~1.5 s` stalls down to `~0.1 s`.
 
@@ -110,11 +111,11 @@ Loaded as a standard Valve Server Plugin (VSP), `srcds_timer_unlock` applies its
 ### 1. Verify Plugin & Patch Status
 
 - Run `plugin_print` in the SRCDS console and confirm:
-  `SRCDS Per-Process Timer Unlock v1.6 (Zero-Driver, VSP002/003)`
+  `SRCDS Per-Process Timer Unlock v1.7 (Zero-Driver, VSP002/003)`
 - Check `addons\srcds_timer_unlock\srcds_timer_unlock.log`:
-  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | DisableSplitQueue=Off | FixEntityListeners=Off | FixPackedEntityPool=Off`
-  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000+Adaptive(margin=6,Patched@0x...) | DisableSplitQueue=On(Patched@0x...) | FixEntityListeners=OK(...) | FixPackedEntityPool=OK(...)`
-  - Whenever v1.6 adaptive recovery triggers in-game, the log records `AdaptiveSplitFallback: wire=...B chunks=... unacked=.../... -> NET_SendLong`.
+  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | DisableSplitQueue=Off | FixEntityListeners=Off | FixPackedEntityPool=Off | FixMaxUpdateRate=Off`
+  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000+Adaptive(margin=6,Patched@0x...) | DisableSplitQueue=On(Patched@0x...) | FixEntityListeners=OK(...) | FixPackedEntityPool=OK(...) | FixMaxUpdateRate=OK(...)`
+  - Whenever adaptive recovery triggers in-game, the log records `AdaptiveSplitFallback: wire=...B chunks=... unacked=.../... -> NET_SendLong`.
 - Run `程序\SleepTest.exe` offline: Phase 1 should report ~`15.6 ms` (Windows default) and Phase 2 should drop to ~`1.0 ms` under `0.5 ms` timer resolution.
 
 ### 2. ASRD Server Crash When Placing Laser Mines With SourceMod `sdkhooks`
@@ -122,7 +123,7 @@ Loaded as a standard Valve Server Plugin (VSP), `srcds_timer_unlock` applies its
 - **Symptom**: On ASRD servers running SourceMod `sdkhooks`, placing a Laser Mine or spawning the 9th entity listener crashes the server immediately (`0xC0000005`).
 - **Root Cause**: SourceMod's `sdkhooks.ext.2.swarm.dll` initializes the entity listener list with 8 slots from the default CRT heap instead of the engine's `tier0` allocator. When the 9th entity listener triggers growth, the server attempts to reallocate that foreign heap block through `tier0`, causing an immediate cross-heap crash.
 - **How the Fix Works**: Enable `FixSdkHooksEntityListeners=1` in `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). Whether `sdkhooks` loads before or after `srcds_timer_unlock`, the list is pre-allocated/migrated to **512 slots** inside the engine's `tier0` allocator.
-- **Outcome**: All subsequent list growth stays inside the engine's own allocator, preventing cross-heap crashes on both stock `server.dll` and proxied `_server_asrd.dll`.
+- **Outcome**: All subsequent list growth stays inside the engine's own allocator, preventing cross-heap crashes across stock `server.dll`, proxied `_server_asrd.dll`, and custom-compiled `server.dll` builds.
 
 ### 3. ASRD Mapchange Crash on 100-Tick Horde Servers (`CUtlRBTree overflow!`)
 
@@ -161,10 +162,17 @@ Loaded as a standard Valve Server Plugin (VSP), `srcds_timer_unlock` applies its
 
 - **Root Cause**: A small number of residential routers, ONTs, or carrier NATs drop IPv4-fragmented UDP packets exceeding standard MTU (~`1500 B`).
 - **Solution**:
-  - Confirm v1.6 `DisableSplitQueue=1` and `AdaptiveSplitFallback=1` (default `AdaptiveFallbackMarginTicks=6`, pre-enabled in `v1.6\presets\reactivedrop\addons\`) are active in `srcds_timer_unlock.ini`—this recovers dropped packets within ~`0.1 s`.
+  - Confirm `DisableSplitQueue=1` and `AdaptiveSplitFallback=1` (default `AdaptiveFallbackMarginTicks=6`, pre-enabled in `presets\reactivedrop\addons\`) are active in `srcds_timer_unlock.ini`—this recovers dropped packets within ~`0.1 s`.
   - If you prefer zero IPv4 fragmentation server-wide, set `MaxDirectPacketSize=1440` with `DisableSplitQueue=1` and restart.
 
-### 8. Uninstall
+### 8. ASRD `sv_maxupdaterate 100` Turns Into `99.900002` (Client Intake Capped at `99/s`)?
+
+- **Symptom**: After setting `sv_maxupdaterate 100` in `server.cfg`, console, or `sm_cvar`, querying the CVar always reports `"99.900002"`, `sv_minupdaterate 100` is simultaneously pushed down to `"99"`, and client `net_graph` `in` snapshot rate caps at `99/s`, skipping one snapshot every second.
+- **Root Cause**: ASRD's built-in `bin\consistency.dll` module installs a global `ConVar` change callback that intercepts rate changes whenever server `-tickrate` is between `60` and `100`, overwriting `sv_maxupdaterate` with `tickrate * 0.999` (`99.900002` in single-precision float at 100 tick). Because the engine reads the truncated integer value (`99`) when assigning each client's snapshot rate, the send interval becomes `10.101 ms` instead of `10.000 ms` (`consistency.dll` is a required `server.dll` dependency, so deleting it prevents server startup).
+- **How the Fix Works**: Enable `FixMaxUpdateRateClamp=1` in ASRD's `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). The plugin adjusts `consistency.dll`'s ceiling multiplier in memory to the full `tickrate` without modifying disk files while keeping values above `tickrate` safely clamped.
+- **Outcome**: `sv_maxupdaterate 100` and `sv_minupdaterate 100` remain exact integer `100`, allowing clients to receive the full `100/s` snapshot rate.
+
+### 9. Uninstall
 
 1. Delete `<game>\addons\srcds_timer_unlock.vdf` and `<game>\addons\srcds_timer_unlock\`.
 2. If you applied power-throttling exemption, run [配置srcds免电源节流.bat](../配置srcds免电源节流.bat) as Administrator and choose `2`.
