@@ -7,11 +7,11 @@
 ![Engine](https://img.shields.io/badge/Source%20Engine-VSP002%20%2F%20VSP003-E34F26?style=flat-square)
 ![Driver](https://img.shields.io/badge/Kernel%20Driver-None-2E8B57?style=flat-square)
 
-面向 **Windows 10 / 11 起源引擎 32 位专用服务器（SRCDS）** 的零内核驱动、零系统配置修改的原生服务端插件（VSP `v1.7`），专为解决以下常见痛点而设计：
+面向 **Windows 10 / 11 起源引擎 32 位专用服务器（SRCDS）** 的零内核驱动、零系统配置修改的原生服务端插件（VSP `v1.8`），专为解决以下常见痛点而设计：
 
 - **通用起源开服锁 SV**：Windows 10 / 11 下 `srcds.exe` 常被系统时钟精度锁死在 `64 / 512 / 667 SV`，控制台最小化还会被电源节流压回 `64`，而很多服主不愿修改 BCD、关闭 Win11 内存完整性或安装老旧内核驱动。
 - **ASRD 100 tick 大尸潮网络瓶颈与速率截断**：《异形丛生：虫启天降》（ASRD）单包超过 `2400B` 后会触发原版分片排队、100 tick 新旧分片互毁与客户端每帧仅收 1 片缺陷导致爆 ping 掉包，极少数外网 NAT 还会拦截超大直发封包；同时官方 `consistency.dll` 会把 `sv_maxupdaterate 100` 强改为 `99.900002`（被引擎取整截断为 `99/s`，每秒固定漏发 1 次快照）。
-- **ASRD 高发服务端崩溃**：安装 SourceMod `sdkhooks` 后放置激光地雷等第 9 个实体监听器会触发跨堆 `0xC0000005` 闪退；100 tick 多人大尸潮单局快照数超过 `65,534` 后，切图则会触发 `CUtlRBTree overflow!` 炸服。
+- **ASRD 高发服务端崩溃与 VScript 死循环卡死**：安装 SourceMod `sdkhooks` 后放置激光地雷等第 9 个实体监听器会触发跨堆 `0xC0000005` 闪退；100 tick 多人大尸潮单局快照数超过 `65,534` 后，切图则会触发 `CUtlRBTree overflow!` 炸服；而在无 `info_node` 跑酷/竞速图或小地图上开启创意工坊随机刷怪（RNG）挑战时，VScript 脚本死循环还会导致 `srcds.exe` 主线程永久卡死且不生成崩溃转储。
 
 将对应游戏预设放入服务端 `addons/` 目录即可在 `srcds.exe` 内存内生效（不改游戏磁盘文件与客户端，VAC 安全），搭配根目录的 [配置srcds免电源节流.bat](../配置srcds免电源节流.bat) 可一键防止控制台后台降频。
 
@@ -31,7 +31,7 @@
 - **`sv_maxupdaterate 100` 截断修复（`FixMaxUpdateRateClamp`）**：解除官方 `consistency.dll` 全局回调将 `sv_maxupdaterate` 强乘 `0.999`（`100` 变成 `99.900002`、被引擎截断为 `99` 包/秒并连带压低 `sv_minupdaterate`）的限制，恢复满 **100 快照/秒**。
 
 ### ASRD 稳定性修复与自检编译套件
-- **两项高发炸服修复**：内置 `FixSdkHooksEntityListeners`（提前在引擎 `tier0` 内存池为实体监听列表预分配 512 槽位，同时兼容官方原版 `server.dll`、代理 `_server_asrd.dll` 与自编译 `server.dll`，根治第 9 个监听器 `0xC0000005` 闪退）与 `FixPackedEntityPoolClear`（解除 16 位红黑树 `65,534` 节点上限，根治大尸潮切图 `CUtlRBTree overflow!`），在 L4D2 等其他游戏中默认关闭、互不干扰。
+- **三项高发炸服与假死保护**：内置 `FixSdkHooksEntityListeners`（提前在引擎 `tier0` 内存池为实体监听列表预分配 512 槽位，同时兼容官方原版 `server.dll`、代理 `_server_asrd.dll` 与自编译 `server.dll`，根治第 9 个监听器 `0xC0000005` 闪退）、`FixPackedEntityPoolClear`（解除 16 位红黑树 `65,534` 节点上限，根治大尸潮切图 `CUtlRBTree overflow!`）与 `VScriptTimeoutMs`（VScript 死循环超时看门狗，默认 `3000ms` 自动熔断超时 Squirrel 脚本、精确输出卡死 `.nut` 文件名与行号并安全回滚虚拟机调用栈，保留全部跑酷图与 RNG 挑战也不再卡死 `srcds.exe`），在 L4D2 等其他游戏中默认关闭、互不干扰。
 - **免节流工具、时钟自检与分级带宽预设**：附带 [配置srcds免电源节流.bat](../配置srcds免电源节流.bat)、`程序\SleepTest.exe` 不开服时钟精度自检工具，以及针对 `8M~20M`（`60/100 tick`、`8~16 人`）测算的 9 份防丢包原汁原味预设（`presets/reactivedrop/cfg/bandwidth_presets/`）和 `>=30M` 宽裕带宽参考配置。
 - **完整源码与一键编译**：零外部运行库依赖，附带完整 C++ 源码与 MSVC 一键编译脚本 `src\build.bat`，开箱即用预设包已集成编译好的最新二进制。
 
@@ -53,7 +53,7 @@
 
 1. **按游戏放入预设目录**：
    - **L4D2**：将 `presets/left4dead2/addons/` 合并到服务端的 `left4dead2/addons/`。
-   - **ASRD（60 / 100 tick 大尸潮）**：将 `presets/reactivedrop/addons/`（已预开启大封包直发、无排队分片、自适应兜底、满速率修复与两项崩溃修复）合并到服务端的 `reactivedrop/addons/`；`8M~20M` 固定带宽服务器可从 `presets/reactivedrop/cfg/bandwidth_presets/` 选择匹配带宽与人数的 `.cfg` 在 `server.cfg` 底部 `exec` 加载，`>=30M` 宽裕带宽服务器可参考 `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg`。
+   - **ASRD（60 / 100 tick 大尸潮）**：将 `presets/reactivedrop/addons/`（已预开启大封包直发、无排队分片、自适应兜底、满速率修复、崩溃修复与 VScript 死循环看门狗）合并到服务端的 `reactivedrop/addons/`；`8M~20M` 固定带宽服务器可从 `presets/reactivedrop/cfg/bandwidth_presets/` 选择匹配带宽与人数的 `.cfg` 在 `server.cfg` 底部 `exec` 加载，`>=30M` 宽裕带宽服务器可参考 `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg`。
 2. **（推荐）配置防后台节流**：以管理员身份运行根目录的 [配置srcds免电源节流.bat](../配置srcds免电源节流.bat)，选 `1` 并拖入 `srcds.exe` 或开服根目录。
 3. **启动并核验**：正常启动 `srcds.exe`，在控制台输入 `plugin_print` 或查看 `addons/srcds_timer_unlock/srcds_timer_unlock.log` 确认 `Loaded OK`。
 
@@ -71,7 +71,7 @@ srcds-timer-unlock/
 │   ├── 使用教程.md                                # 详细配置、实现原理与故障排查（中文）
 │   └── USER_GUIDE.md                             # Detailed User Guide & Troubleshooting (EN)
 ├── 配置srcds免电源节流.bat                        # Windows 原生 powercfg 免电源/时钟节流工具
-├── presets/                                      # 开箱即用标准预设包（v1.7 DLL）
+├── presets/                                      # 开箱即用标准预设包（v1.8 DLL）
 │   ├── left4dead2/addons/                        # L4D2 预设（VSP002，ASRD 专属补丁默认关闭）
 │   │   ├── srcds_timer_unlock.vdf
 │   │   └── srcds_timer_unlock/
@@ -89,7 +89,7 @@ srcds-timer-unlock/
 ├── 程序/
 │   └── SleepTest.exe                             # Sleep(1) 时钟精度自检工具（x86）
 └── src/                                          # 完整 C++ 源码与编译脚本
-    ├── srcds_timer_unlock.cpp                    # VSP002/003 插件源码（v1.7）
+    ├── srcds_timer_unlock.cpp                    # VSP002/003 插件源码（v1.8）
     ├── SleepTest.cpp                             # 自检工具源码
     └── build.bat                                 # MSVC 一键编译脚本
 ```

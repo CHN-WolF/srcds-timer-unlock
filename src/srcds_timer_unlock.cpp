@@ -1364,6 +1364,588 @@ static void RemoveMaxUpdateRateClampFix() {
 }
 
 // ---------------------------------------------------------------------------
+// Optional In-Memory VScript Infinite-Loop Watchdog (ASRD vscript.dll)
+// Workshop challenges (e.g. RNG challenges calling InfoNodes.GetNodeType in
+// `while` loops without `GetNumNodes() <= 0` or `num_tries` bounds) freeze
+// srcds.exe indefinitely without crashing on 0-node parkour/race maps or
+// small maps.
+//
+// Hooks two points inside Squirrel 2 `SQVM::Execute` in vscript.dll:
+//   1. `SQVM::Execute` 5-byte prologue (`sub esp,7Ch; push ebx; push ebp`) ->
+//      tracks top-level vs nested (`DoIncludeScript`) execution depth so an
+//      entire top-level VScript invocation shares a single QPC deadline.
+//   2. Bytecode dispatch head (`mov eax, [ebp+8Ch]`, 6 bytes) ->
+//      2-instruction fast path checks QPC once every 4,096 bytecode ops
+//      (<0.5 ns/op overhead). When the deadline expires, logs the offending
+//      `.nut` script, line number, and function name, sets `vm->_lasterror`
+//      via vscript.dll's internal `sq_throwerror`, and jumps directly to
+//      `SQVM::Execute`'s native `exception_restore` handler to unwind all
+//      frames (including nested `try/catch` blocks) cleanly.
+// Restored cleanly on Unload() / DLL_PROCESS_DETACH.
+// ---------------------------------------------------------------------------
+static constexpr uint32_t kVScriptStepMask = 0x0FFFu; // Check QPC every 4,096 bytecode ops
+static constexpr size_t   kVScriptStubAllocSize = 256;
+
+static uint8_t*      g_vscriptExecAddr = nullptr;
+static uint8_t       g_vscriptExecOrig[5] = {};
+static uint8_t*      g_vscriptDispAddr = nullptr;
+static uint8_t       g_vscriptDispOrig[6] = {};
+static uint8_t*      g_vscriptStubMem = nullptr;
+static bool          g_vscriptWatchdogPatched = false;
+
+static volatile LONG g_vscriptWatchdogEnabled = 0;
+static volatile LONG g_vscriptOwnerTid = 0;
+static volatile LONG g_vscriptAbortTotal = 0;
+static uint32_t      g_vscriptStepCounter = 0;
+static int           g_vscriptExecDepth = 0;
+static int           g_vscriptTimeoutMsCfg = 0;
+static LONGLONG      g_vscriptTimeoutTicks = 0;
+static LONGLONG      g_vscriptStartQpc = 0;
+static LONGLONG      g_vscriptDeadlineQpc = 0;
+static int           g_vscriptTimedOut = 0;
+static int           g_vscriptLoggedThisRun = 0;
+static int           g_vscriptErrorHandlerGrace = 0;
+
+static const char kVScriptTimeoutErrMsg[] =
+    "[srcds_timer_unlock] VScript execution timed out (infinite loop aborted)";
+
+static void LogVScriptWatchdogAbort(int elapsedMs, int limitMs, const char* location, LONG totalAborts);
+
+static bool ExtractVScriptLocationRaw(
+    const void* vm,
+    const char** outSrc, int* outSrcLen,
+    const char** outFunc, int* outFuncLen,
+    int* outLine) {
+    *outSrc = nullptr;
+    *outSrcLen = 0;
+    *outFunc = nullptr;
+    *outFuncLen = 0;
+    *outLine = -1;
+    if (!vm) return false;
+
+    __try {
+        const auto* rawVm = static_cast<const uint8_t*>(vm);
+        const auto* ci = *reinterpret_cast<const uint8_t* const*>(rawVm + 0x8C);
+        if (!ci) return false;
+
+        // Verify CallInfo::_closure is OT_CLOSURE (0x08000100)
+        const uint32_t closureType = *reinterpret_cast<const uint32_t*>(ci + 0x08);
+        if (closureType != 0x08000100u) return false;
+
+        const auto* closure = *reinterpret_cast<const uint8_t* const*>(ci + 0x0C);
+        if (!closure) return false;
+
+        const auto* funcProto = *reinterpret_cast<const uint8_t* const*>(closure + 0x24);
+        if (!funcProto) return false;
+
+        // _sourcename (SQObjectPtr at +0x0C, OT_STRING == 0x08000010)
+        if (*reinterpret_cast<const uint32_t*>(funcProto + 0x0C) == 0x08000010u) {
+            const auto* sqStr = *reinterpret_cast<const uint8_t* const*>(funcProto + 0x10);
+            if (sqStr) {
+                const int len = *reinterpret_cast<const int*>(sqStr + 0x14);
+                if (len > 0 && len < 512) {
+                    *outSrc = reinterpret_cast<const char*>(sqStr + 0x1C);
+                    *outSrcLen = len;
+                }
+            }
+        }
+
+        // _name (SQObjectPtr at +0x14, OT_STRING == 0x08000010)
+        if (*reinterpret_cast<const uint32_t*>(funcProto + 0x14) == 0x08000010u) {
+            const auto* sqStr = *reinterpret_cast<const uint8_t* const*>(funcProto + 0x18);
+            if (sqStr) {
+                const int len = *reinterpret_cast<const int*>(sqStr + 0x14);
+                if (len > 0 && len < 256) {
+                    *outFunc = reinterpret_cast<const char*>(sqStr + 0x1C);
+                    *outFuncLen = len;
+                }
+            }
+        }
+
+        // Line number lookup matching SQFunctionProto::GetLine (+0x2C = _nlineinfos, +0x30 = _lineinfos, +0x60 = _instructions)
+        const auto* ip = *reinterpret_cast<const uint8_t* const*>(ci + 0x00);
+        const int nLineInfos = *reinterpret_cast<const int*>(funcProto + 0x2C);
+        const auto* lineInfos = *reinterpret_cast<const int* const*>(funcProto + 0x30);
+        const uint8_t* instrBase = funcProto + 0x60;
+        if (ip >= instrBase && lineInfos != nullptr && nLineInfos > 0 && nLineInfos < 1000000) {
+            const ptrdiff_t byteDiff = ip - instrBase;
+            if (byteDiff >= 0 && byteDiff < (1000000 * 8)) {
+                const int op = static_cast<int>(byteDiff >> 3) + 1;
+                int line = lineInfos[0];
+                for (int i = 1; i < nLineInfos; ++i) {
+                    if (lineInfos[i * 2 + 1] >= op) break;
+                    line = lineInfos[i * 2];
+                }
+                *outLine = line;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+static void FormatVScriptLocation(const void* vm, char* outBuf, size_t outSize) {
+    if (!outBuf || outSize == 0) return;
+    const char* src = nullptr;
+    const char* fn = nullptr;
+    int srcLen = 0, fnLen = 0, line = -1;
+    if (ExtractVScriptLocationRaw(vm, &src, &srcLen, &fn, &fnLen, &line) && (src || fn || line >= 0)) {
+        const char* safeSrc = (src && srcLen > 0) ? src : "<unknown>";
+        const int safeSrcLen = (src && srcLen > 0) ? srcLen : 9;
+        const char* safeFn = (fn && fnLen > 0) ? fn : "main";
+        const int safeFnLen = (fn && fnLen > 0) ? fnLen : 4;
+        if (line >= 0) {
+            std::snprintf(outBuf, outSize, "%.*s:%d (func=%.*s)",
+                safeSrcLen, safeSrc, line, safeFnLen, safeFn);
+        } else {
+            std::snprintf(outBuf, outSize, "%.*s (func=%.*s)",
+                safeSrcLen, safeSrc, safeFnLen, safeFn);
+        }
+    } else {
+        std::snprintf(outBuf, outSize, "vm=0x%08lX",
+            static_cast<unsigned long>(reinterpret_cast<uintptr_t>(vm)));
+    }
+}
+
+static uint32_t ReadSquirrelErrorHandlerTypeSafe(const void* vm) {
+    if (!vm) return 0;
+    __try {
+        return *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(vm) + 0x50);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static void __stdcall OnVScriptExecuteEnter(void* vm) {
+    if (InterlockedCompareExchange(&g_vscriptWatchdogEnabled, 1, 1) == 0 ||
+        g_vscriptTimeoutTicks <= 0) {
+        return;
+    }
+    const LONG tid = static_cast<LONG>(GetCurrentThreadId());
+    const LONG prevOwner = InterlockedCompareExchange(&g_vscriptOwnerTid, tid, 0);
+    if (prevOwner != 0 && prevOwner != tid) {
+        return;
+    }
+
+    if (g_vscriptExecDepth <= 0) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        g_vscriptExecDepth = 1;
+        g_vscriptStartQpc = now.QuadPart;
+        g_vscriptDeadlineQpc = now.QuadPart + g_vscriptTimeoutTicks;
+        g_vscriptTimedOut = 0;
+        g_vscriptLoggedThisRun = 0;
+        g_vscriptErrorHandlerGrace = 0;
+        g_vscriptStepCounter = 0;
+    } else {
+        ++g_vscriptExecDepth;
+        if (g_vscriptTimedOut != 0) {
+            bool giveGrace = false;
+            if (g_vscriptErrorHandlerGrace == 0 && ReadSquirrelErrorHandlerTypeSafe(vm) == 0x08000100u) {
+                g_vscriptErrorHandlerGrace = 1;
+                giveGrace = true;
+            }
+            g_vscriptStepCounter = giveGrace ? 0u : kVScriptStepMask;
+        }
+    }
+}
+
+static void __stdcall OnVScriptExecuteLeave(void* /*vm*/) {
+    const LONG tid = static_cast<LONG>(GetCurrentThreadId());
+    if (InterlockedCompareExchange(&g_vscriptOwnerTid, 0, 0) != tid) {
+        return;
+    }
+    if (g_vscriptExecDepth > 1) {
+        --g_vscriptExecDepth;
+        if (g_vscriptTimedOut != 0) {
+            g_vscriptStepCounter = kVScriptStepMask;
+        }
+    } else {
+        g_vscriptExecDepth = 0;
+        g_vscriptTimedOut = 0;
+        g_vscriptDeadlineQpc = 0;
+        InterlockedExchange(&g_vscriptOwnerTid, 0);
+    }
+}
+
+static const char* __stdcall CheckVScriptWatchdogStep(void* vm) {
+    if (InterlockedCompareExchange(&g_vscriptWatchdogEnabled, 1, 1) == 0) {
+        return nullptr;
+    }
+    const LONG tid = static_cast<LONG>(GetCurrentThreadId());
+    if (InterlockedCompareExchange(&g_vscriptOwnerTid, 0, 0) != tid ||
+        g_vscriptExecDepth <= 0 ||
+        g_vscriptDeadlineQpc <= 0) {
+        return nullptr;
+    }
+
+    if (g_vscriptTimedOut == 0) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart < g_vscriptDeadlineQpc) {
+            return nullptr;
+        }
+        g_vscriptTimedOut = 1;
+
+        if (g_vscriptLoggedThisRun == 0) {
+            g_vscriptLoggedThisRun = 1;
+            const LONG total = InterlockedIncrement(&g_vscriptAbortTotal);
+
+            LARGE_INTEGER freq;
+            QueryPerformanceFrequency(&freq);
+            int elapsedMs = g_vscriptTimeoutMsCfg;
+            if (freq.QuadPart > 0 && now.QuadPart >= g_vscriptStartQpc) {
+                elapsedMs = static_cast<int>(
+                    ((now.QuadPart - g_vscriptStartQpc) * 1000LL) / freq.QuadPart);
+            }
+
+            char locBuf[320];
+            FormatVScriptLocation(vm, locBuf, sizeof(locBuf));
+            LogVScriptWatchdogAbort(elapsedMs, g_vscriptTimeoutMsCfg, locBuf, total);
+        }
+    }
+
+    g_vscriptStepCounter = kVScriptStepMask;
+    return kVScriptTimeoutErrMsg;
+}
+
+static void WriteRel32(uint8_t* instrAddr, size_t instrLen, uintptr_t targetAddr) {
+    const int32_t rel = static_cast<int32_t>(
+        static_cast<intptr_t>(targetAddr) -
+        static_cast<intptr_t>(reinterpret_cast<uintptr_t>(instrAddr) + instrLen));
+    std::memcpy(instrAddr + (instrLen - 4), &rel, 4);
+}
+
+static bool InstallVScriptWatchdog(int timeoutMs, char* statusBuf, size_t statusBufSize) {
+    if (timeoutMs <= 0) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "Off");
+        return false;
+    }
+    if (timeoutMs < 100) timeoutMs = 100;
+    if (timeoutMs > 60000) timeoutMs = 60000;
+
+    LARGE_INTEGER freq;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "NoQPC");
+        return false;
+    }
+    g_vscriptTimeoutMsCfg = timeoutMs;
+    g_vscriptTimeoutTicks = (freq.QuadPart * static_cast<LONGLONG>(timeoutMs)) / 1000LL;
+
+    if (g_vscriptWatchdogPatched) {
+        InterlockedExchange(&g_vscriptWatchdogEnabled, 1);
+        if (statusBuf && statusBufSize) {
+            std::snprintf(statusBuf, statusBufSize, "%dms(AlreadyOK@0x%08lX)",
+                timeoutMs,
+                static_cast<unsigned long>(reinterpret_cast<uintptr_t>(g_vscriptExecAddr)));
+        }
+        return true;
+    }
+
+    HMODULE hVScript = GetModuleHandleA("vscript.dll");
+    if (!hVScript) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "%dms(Deferred)", timeoutMs);
+        return false;
+    }
+
+    auto base = reinterpret_cast<uint8_t*>(hVScript);
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    const uintptr_t imgStart = reinterpret_cast<uintptr_t>(base);
+    const uintptr_t imgEnd = imgStart + nt->OptionalHeader.SizeOfImage;
+
+    // 1. Locate SQVM::Execute prologue (28 relocation-free bytes):
+    //    83 EC 7C 53 55 8B AC 24 88 00 00 00 8B 8D 98 00 00 00 83 C1 01 83 F9 64 56 57 7E 1B
+    static const uint8_t kExecPrologueSig[28] = {
+        0x83, 0xEC, 0x7C,                         // sub esp, 7Ch
+        0x53,                                     // push ebx
+        0x55,                                     // push ebp
+        0x8B, 0xAC, 0x24, 0x88, 0x00, 0x00, 0x00, // mov ebp, [esp+88h]
+        0x8B, 0x8D, 0x98, 0x00, 0x00, 0x00,       // mov ecx, [ebp+98h]
+        0x83, 0xC1, 0x01,                         // add ecx, 1
+        0x83, 0xF9, 0x64,                         // cmp ecx, 64h
+        0x56,                                     // push esi
+        0x57,                                     // push edi
+        0x7E, 0x1B                                // jle +1Bh
+    };
+
+    // 2. Locate SQVM::Execute bytecode dispatch head (30 relocation-free bytes):
+    //    8B 85 8C 00 00 00 8B 18 8D 4B 08 89 08 0F B6 43 04 83 F8 3C 77 EA BE 01 00 00 01 FF 24 85
+    static const uint8_t kDispHeadSig[30] = {
+        0x8B, 0x85, 0x8C, 0x00, 0x00, 0x00,       // mov eax, [ebp+8Ch] (6 bytes)
+        0x8B, 0x18,                               // mov ebx, [eax]
+        0x8D, 0x4B, 0x08,                         // lea ecx, [ebx+8]
+        0x89, 0x08,                               // mov [eax], ecx
+        0x0F, 0xB6, 0x43, 0x04,                   // movzx eax, byte ptr [ebx+4]
+        0x83, 0xF8, 0x3C,                         // cmp eax, 3Ch
+        0x77, 0xEA,                               // ja  dispatch_head
+        0xBE, 0x01, 0x00, 0x00, 0x01,             // mov esi, 1000001h
+        0xFF, 0x24, 0x85                          // jmp dword ptr [eax*4 + jmpTbl]
+    };
+
+    uint8_t* foundExec = nullptr;
+    uint8_t* foundDisp = nullptr;
+    int execMatches = 0;
+    int dispMatches = 0;
+
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s, ++sec) {
+        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+        const size_t sz = sec->Misc.VirtualSize ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+        if (sz < 0x100) continue;
+        uint8_t* start = base + sec->VirtualAddress;
+
+        const size_t execLimit = sz - sizeof(kExecPrologueSig);
+        for (size_t i = 0; i <= execLimit; ++i) {
+            if (start[i] == 0x83 && std::memcmp(start + i, kExecPrologueSig, sizeof(kExecPrologueSig)) == 0) {
+                foundExec = start + i;
+                ++execMatches;
+            }
+        }
+
+        const size_t dispLimit = sz - sizeof(kDispHeadSig);
+        for (size_t i = 0; i <= dispLimit; ++i) {
+            if (start[i] == 0x8B && std::memcmp(start + i, kDispHeadSig, sizeof(kDispHeadSig)) == 0) {
+                foundDisp = start + i;
+                ++dispMatches;
+            }
+        }
+    }
+
+    if (execMatches != 1 || dispMatches != 1 || !foundExec || !foundDisp ||
+        foundDisp <= foundExec || (foundDisp - foundExec) > 0x400) {
+        if (statusBuf && statusBufSize) {
+            std::snprintf(statusBuf, statusBufSize, "%dms(SigNotFound:%d/%d)",
+                timeoutMs, execMatches, dispMatches);
+        }
+        return false;
+    }
+
+    // 3. Dynamically resolve sq_throwerror and exception_restore from _OP_LINE's
+    //    debugger termination block right after foundDisp (+0x30..+0xB0):
+    //      B8 <imm32>       mov eax, "terminated by debugger"
+    //      8B FD            mov edi, ebp
+    //      E8 <relThrow32>  call sq_throwerror
+    //      E9 <relUnwind32> jmp  exception_restore
+    uintptr_t sqThrowErrorAddr = 0;
+    uintptr_t exceptionRestoreAddr = 0;
+    int abortMatches = 0;
+    for (size_t off = 0x30; off <= 0xB0; ++off) {
+        uint8_t* p = foundDisp + off;
+        if (reinterpret_cast<uintptr_t>(p) + 17 > imgEnd) break;
+        if (p[0] == 0xB8 && p[5] == 0x8B && p[6] == 0xFD && p[7] == 0xE8 && p[12] == 0xE9) {
+            int32_t relThrow = 0, relUnwind = 0;
+            std::memcpy(&relThrow, p + 8, 4);
+            std::memcpy(&relUnwind, p + 13, 4);
+            const uintptr_t candThrow = reinterpret_cast<uintptr_t>(p + 12) + static_cast<intptr_t>(relThrow);
+            const uintptr_t candUnwind = reinterpret_cast<uintptr_t>(p + 17) + static_cast<intptr_t>(relUnwind);
+            if (candThrow >= imgStart && candThrow < imgEnd &&
+                candUnwind > reinterpret_cast<uintptr_t>(foundDisp) &&
+                candUnwind < reinterpret_cast<uintptr_t>(foundDisp) + 0x3000) {
+                sqThrowErrorAddr = candThrow;
+                exceptionRestoreAddr = candUnwind;
+                ++abortMatches;
+            }
+        }
+    }
+
+    if (abortMatches != 1 || !sqThrowErrorAddr || !exceptionRestoreAddr) {
+        if (statusBuf && statusBufSize) {
+            std::snprintf(statusBuf, statusBufSize, "%dms(SubSigNotFound:%d)", timeoutMs, abortMatches);
+        }
+        return false;
+    }
+
+    // 4. Build executable trampoline + wrapper stubs
+    auto* stub = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, kVScriptStubAllocSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!stub) {
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "%dms(AllocFailed)", timeoutMs);
+        return false;
+    }
+    std::memset(stub, 0xCC, kVScriptStubAllocSize);
+
+    // [0x00..0x09] Trampoline_SQVM_Execute: execute stolen 5 bytes, jmp foundExec + 5
+    std::memcpy(stub + 0x00, foundExec, 5);
+    stub[0x05] = 0xE9;
+    WriteRel32(stub + 0x05, 5, reinterpret_cast<uintptr_t>(foundExec + 5));
+
+    // [0x10..0x49] Wrapper_SQVM_Execute: preserves eax/ecx/edx (et==2 uses eax!),
+    // tracks OnVScriptExecuteEnter / OnVScriptExecuteLeave across all ret 18h paths.
+    stub[0x10] = 0x50; // push eax
+    stub[0x11] = 0x51; // push ecx
+    stub[0x12] = 0x52; // push edx
+    stub[0x13] = 0xFF; stub[0x14] = 0x74; stub[0x15] = 0x24; stub[0x16] = 0x10; // push dword ptr [esp+10h] (vm)
+    stub[0x17] = 0xE8;
+    WriteRel32(stub + 0x17, 5, reinterpret_cast<uintptr_t>(&OnVScriptExecuteEnter));
+    stub[0x1C] = 0x5A; // pop edx
+    stub[0x1D] = 0x59; // pop ecx
+    stub[0x1E] = 0x58; // pop eax
+    for (size_t k = 0; k < 6; ++k) {
+        uint8_t* dst = stub + 0x1F + k * 4;
+        dst[0] = 0xFF; dst[1] = 0x74; dst[2] = 0x24; dst[3] = 0x18; // push dword ptr [esp+18h]
+    }
+    stub[0x37] = 0xE8;
+    WriteRel32(stub + 0x37, 5, reinterpret_cast<uintptr_t>(stub + 0x00)); // call Trampoline_SQVM_Execute
+    stub[0x3C] = 0x50; // push eax (preserve bool return value al)
+    stub[0x3D] = 0xFF; stub[0x3E] = 0x74; stub[0x3F] = 0x24; stub[0x40] = 0x08; // push dword ptr [esp+08h] (vm)
+    stub[0x41] = 0xE8;
+    WriteRel32(stub + 0x41, 5, reinterpret_cast<uintptr_t>(&OnVScriptExecuteLeave));
+    stub[0x46] = 0x58; // pop eax
+    stub[0x47] = 0xC2; stub[0x48] = 0x18; stub[0x49] = 0x00; // ret 18h
+
+    // [0x50..0x8E] Stub_DispatchHead:
+    //   Fast path: (++g_vscriptStepCounter & 0x0FFF) != 0 -> mov eax,[ebp+8Ch]; jmp foundDisp+6
+    //   Slow path: calls CheckVScriptWatchdogStep(ebp); if non-null, calls sq_throwerror & jmps exception_restore
+    const uint32_t counterAddr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&g_vscriptStepCounter));
+    const uint32_t stepMask = kVScriptStepMask;
+    stub[0x50] = 0x83; stub[0x51] = 0x05; // add dword ptr [g_vscriptStepCounter], 1
+    std::memcpy(stub + 0x52, &counterAddr, 4);
+    stub[0x56] = 0x01;
+    stub[0x57] = 0xF7; stub[0x58] = 0x05; // test dword ptr [g_vscriptStepCounter], 0x0FFF
+    std::memcpy(stub + 0x59, &counterAddr, 4);
+    std::memcpy(stub + 0x5D, &stepMask, 4);
+    stub[0x61] = 0x74; stub[0x62] = 0x0B; // jz slow_path (+0x6E)
+    // resume (+0x63):
+    std::memcpy(stub + 0x63, foundDisp, 6); // mov eax, dword ptr [ebp+8Ch]
+    stub[0x69] = 0xE9;
+    WriteRel32(stub + 0x69, 5, reinterpret_cast<uintptr_t>(foundDisp + 6));
+    // slow_path (+0x6E):
+    stub[0x6E] = 0x51; // push ecx
+    stub[0x6F] = 0x52; // push edx
+    stub[0x70] = 0x57; // push edi
+    stub[0x71] = 0x55; // push ebp (arg1 = SQVM* vm)
+    stub[0x72] = 0xE8;
+    WriteRel32(stub + 0x72, 5, reinterpret_cast<uintptr_t>(&CheckVScriptWatchdogStep));
+    stub[0x77] = 0x85; stub[0x78] = 0xC0; // test eax, eax
+    stub[0x79] = 0x75; stub[0x7A] = 0x05; // jne abort_path (+0x80)
+    stub[0x7B] = 0x5F; // pop edi
+    stub[0x7C] = 0x5A; // pop edx
+    stub[0x7D] = 0x59; // pop ecx
+    stub[0x7E] = 0xEB; stub[0x7F] = 0xE3; // jmp resume (+0x63)
+    // abort_path (+0x80):
+    stub[0x80] = 0x5F; // pop edi
+    stub[0x81] = 0x5A; // pop edx
+    stub[0x82] = 0x59; // pop ecx
+    stub[0x83] = 0x8B; stub[0x84] = 0xFD; // mov edi, ebp (SQVM*)
+    stub[0x85] = 0xE8;
+    WriteRel32(stub + 0x85, 5, sqThrowErrorAddr); // call sq_throwerror
+    stub[0x8A] = 0xE9;
+    WriteRel32(stub + 0x8A, 5, exceptionRestoreAddr); // jmp exception_restore
+
+    DWORD stubOldProt = 0;
+    VirtualProtect(stub, kVScriptStubAllocSize, PAGE_EXECUTE_READ, &stubOldProt);
+    FlushInstructionCache(GetCurrentProcess(), stub, kVScriptStubAllocSize);
+
+    // 5. Patch foundExec (5 bytes) and foundDisp (6 bytes)
+    DWORD oldProtExec = 0;
+    if (!VirtualProtect(foundExec, 5, PAGE_EXECUTE_READWRITE, &oldProtExec)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "%dms(ProtectExecFailed)", timeoutMs);
+        return false;
+    }
+    DWORD oldProtDisp = 0;
+    if (!VirtualProtect(foundDisp, 6, PAGE_EXECUTE_READWRITE, &oldProtDisp)) {
+        DWORD dummy = 0;
+        VirtualProtect(foundExec, 5, oldProtExec, &dummy);
+        VirtualFree(stub, 0, MEM_RELEASE);
+        if (statusBuf && statusBufSize) std::snprintf(statusBuf, statusBufSize, "%dms(ProtectDispFailed)", timeoutMs);
+        return false;
+    }
+
+    std::memcpy(g_vscriptExecOrig, foundExec, 5);
+    std::memcpy(g_vscriptDispOrig, foundDisp, 6);
+
+    uint8_t execPatch[5];
+    execPatch[0] = 0xE9;
+    WriteRel32(execPatch, 5, reinterpret_cast<uintptr_t>(stub + 0x10));
+    // Recompute relative jump from foundExec itself!
+    {
+        const int32_t relExec = static_cast<int32_t>(
+            reinterpret_cast<intptr_t>(stub + 0x10) -
+            reinterpret_cast<intptr_t>(foundExec + 5));
+        std::memcpy(execPatch + 1, &relExec, 4);
+    }
+
+    uint8_t dispPatch[6];
+    dispPatch[0] = 0xE9;
+    {
+        const int32_t relDisp = static_cast<int32_t>(
+            reinterpret_cast<intptr_t>(stub + 0x50) -
+            reinterpret_cast<intptr_t>(foundDisp + 5));
+        std::memcpy(dispPatch + 1, &relDisp, 4);
+    }
+    dispPatch[5] = 0x90;
+
+    g_vscriptExecDepth = 0;
+    g_vscriptTimedOut = 0;
+    g_vscriptDeadlineQpc = 0;
+    g_vscriptStepCounter = 0;
+    InterlockedExchange(&g_vscriptOwnerTid, 0);
+    InterlockedExchange(&g_vscriptWatchdogEnabled, 1);
+
+    std::memcpy(foundExec, execPatch, 5);
+    std::memcpy(foundDisp, dispPatch, 6);
+
+    DWORD dummy = 0;
+    VirtualProtect(foundDisp, 6, oldProtDisp, &dummy);
+    VirtualProtect(foundExec, 5, oldProtExec, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), foundExec, 5);
+    FlushInstructionCache(GetCurrentProcess(), foundDisp, 6);
+
+    g_vscriptExecAddr = foundExec;
+    g_vscriptDispAddr = foundDisp;
+    g_vscriptStubMem = stub;
+    g_vscriptWatchdogPatched = true;
+
+    if (statusBuf && statusBufSize) {
+        std::snprintf(statusBuf, statusBufSize, "%dms(OK@0x%08lX)",
+            timeoutMs,
+            static_cast<unsigned long>(reinterpret_cast<uintptr_t>(foundExec)));
+    }
+    return true;
+}
+
+static void RemoveVScriptWatchdog() {
+    InterlockedExchange(&g_vscriptWatchdogEnabled, 0);
+    if (g_vscriptWatchdogPatched) {
+        if (g_vscriptDispAddr) {
+            DWORD oldProt = 0;
+            if (VirtualProtect(g_vscriptDispAddr, 6, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                std::memcpy(g_vscriptDispAddr, g_vscriptDispOrig, 6);
+                DWORD dummy = 0;
+                VirtualProtect(g_vscriptDispAddr, 6, oldProt, &dummy);
+                FlushInstructionCache(GetCurrentProcess(), g_vscriptDispAddr, 6);
+            }
+        }
+        if (g_vscriptExecAddr) {
+            DWORD oldProt = 0;
+            if (VirtualProtect(g_vscriptExecAddr, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                std::memcpy(g_vscriptExecAddr, g_vscriptExecOrig, 5);
+                DWORD dummy = 0;
+                VirtualProtect(g_vscriptExecAddr, 5, oldProt, &dummy);
+                FlushInstructionCache(GetCurrentProcess(), g_vscriptExecAddr, 5);
+            }
+        }
+        if (g_vscriptStubMem) {
+            VirtualFree(g_vscriptStubMem, 0, MEM_RELEASE);
+            g_vscriptStubMem = nullptr;
+        }
+        g_vscriptWatchdogPatched = false;
+        g_vscriptExecAddr = nullptr;
+        g_vscriptDispAddr = nullptr;
+    }
+    g_vscriptExecDepth = 0;
+    g_vscriptTimedOut = 0;
+    g_vscriptDeadlineQpc = 0;
+    InterlockedExchange(&g_vscriptOwnerTid, 0);
+}
+
+// ---------------------------------------------------------------------------
 // Shared Core Implementation (used by both VSP 002 and VSP 003 shims)
 // ---------------------------------------------------------------------------
 class CTimerUnlockCore {
@@ -1388,6 +1970,7 @@ public:
         , m_fixEntityListeners(0)
         , m_fixPackedEntityPool(0)
         , m_fixMaxUpdateRateClamp(0)
+        , m_vscriptTimeoutMs(0)
         , m_logToConsole(1)
         , m_logToFile(1)
         , m_active(0)
@@ -1508,11 +2091,18 @@ public:
             std::snprintf(rateFixStatus, sizeof(rateFixStatus), "Off");
         }
 
-        char msg[1408];
+        char vscriptStatus[128];
+        if (m_vscriptTimeoutMs > 0) {
+            InstallVScriptWatchdog(m_vscriptTimeoutMs, vscriptStatus, sizeof(vscriptStatus));
+        } else {
+            std::snprintf(vscriptStatus, sizeof(vscriptStatus), "Off");
+        }
+
+        char msg[1536];
         if (stSet >= 0) {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s | FixMaxUpdateRate=%s\n",
+                "[srcds_timer_unlock] Loaded OK (%s) | PID=%lu | Desired=%.4fms | Actual=%.4fms (Range %.4f..%.4fms) | IgnoreTimerThrottle=%s | ExecSpeedThrottle=%s | HighPrio=%d | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s | FixMaxUpdateRate=%s | VScriptWatchdog=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 GetCurrentProcessId(),
                 desired / 10000.0,
@@ -1529,11 +2119,12 @@ public:
                 splitQueueStatus,
                 entFixStatus,
                 poolFixStatus,
-                rateFixStatus);
+                rateFixStatus,
+                vscriptStatus);
         } else {
             std::snprintf(
                 msg, sizeof(msg),
-                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s | FixMaxUpdateRate=%s\n",
+                "[srcds_timer_unlock] Loaded with warning (%s): NtSetTimerResolution failed (status=0x%08lX) | HighResSleep1=%s(%ldus,mods=%d) | MaxDirectPacket=%s | DisableSplitQueue=%s | FixEntityListeners=%s | FixPackedEntityPool=%s | FixMaxUpdateRate=%s | VScriptWatchdog=%s\n",
                 ifaceTag ? ifaceTag : "VSP",
                 static_cast<unsigned long>(stSet),
                 m_highResSleep1 ? "On" : "Off",
@@ -1543,7 +2134,8 @@ public:
                 splitQueueStatus,
                 entFixStatus,
                 poolFixStatus,
-                rateFixStatus);
+                rateFixStatus,
+                vscriptStatus);
         }
 
         LogMessage(msg, true);
@@ -1551,6 +2143,7 @@ public:
     }
 
     void Unload() {
+        RemoveVScriptWatchdog();
         RemoveMaxUpdateRateClampFix();
         RemovePackedEntityPoolFix();
         RemoveNetDirectPatch();
@@ -1562,6 +2155,7 @@ public:
 
     void Pause() {
         InterlockedExchange(&g_hookActive, 0);
+        InterlockedExchange(&g_vscriptWatchdogEnabled, 0);
         ReleaseTimer("Pause");
     }
 
@@ -1570,10 +2164,13 @@ public:
         if (m_highResSleep1 != 0 && m_hookedModules > 0) {
             InterlockedExchange(&g_hookActive, 1);
         }
+        if (m_vscriptTimeoutMs > 0 && g_vscriptWatchdogPatched) {
+            InterlockedExchange(&g_vscriptWatchdogEnabled, 1);
+        }
     }
 
     const char* GetDescription() const {
-        return "SRCDS Per-Process Timer Unlock v1.7 (Zero-Driver, VSP002/003)";
+        return "SRCDS Per-Process Timer Unlock v1.8 (Zero-Driver, VSP002/003)";
     }
 
     void LogExternal(const char* text) {
@@ -1598,6 +2195,16 @@ public:
                 char msg[256];
                 std::snprintf(msg, sizeof(msg),
                     "[srcds_timer_unlock] %s FixMaxUpdateRate=%s\n",
+                    phase ? phase : "Map", status);
+                LogMessage(msg, false);
+            }
+        }
+        if (m_vscriptTimeoutMs > 0 && !g_vscriptWatchdogPatched && GetModuleHandleA("vscript.dll") != nullptr) {
+            char status[128];
+            if (InstallVScriptWatchdog(m_vscriptTimeoutMs, status, sizeof(status))) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                    "[srcds_timer_unlock] %s VScriptWatchdog=%s\n",
                     phase ? phase : "Map", status);
                 LogMessage(msg, false);
             }
@@ -1678,6 +2285,7 @@ private:
         m_fixEntityListeners = GetPrivateProfileIntA("TimerUnlock", "FixSdkHooksEntityListeners", 0, m_iniPath);
         m_fixPackedEntityPool = GetPrivateProfileIntA("TimerUnlock", "FixPackedEntityPoolClear", 0, m_iniPath);
         m_fixMaxUpdateRateClamp = GetPrivateProfileIntA("TimerUnlock", "FixMaxUpdateRateClamp", 0, m_iniPath);
+        m_vscriptTimeoutMs = static_cast<int>(GetPrivateProfileIntA("TimerUnlock", "VScriptTimeoutMs", 0, m_iniPath));
         m_logToConsole = GetPrivateProfileIntA("TimerUnlock", "LogToConsole", 1, m_iniPath);
         m_logToFile = GetPrivateProfileIntA("TimerUnlock", "LogToFile", 1, m_iniPath);
     }
@@ -1767,6 +2375,7 @@ private:
     int m_fixEntityListeners;
     int m_fixPackedEntityPool;
     int m_fixMaxUpdateRateClamp;
+    int m_vscriptTimeoutMs;
     int m_logToConsole;
     int m_logToFile;
     volatile LONG m_active;
@@ -1802,6 +2411,14 @@ static void LogLargePacketEvent(int wireLen, int outSeq, int outSeqAck, int unac
     std::snprintf(msg, sizeof(msg),
         "[srcds_timer_unlock] LargeWirePacket%s: wire=%dB unacked=%d (out=%d ack=%d lat=%dms)\n",
         isPeak ? "(PEAK)" : "", wireLen, unacked, outSeq, outSeqAck, latMs);
+    g_Core.LogExternal(msg);
+}
+
+static void LogVScriptWatchdogAbort(int elapsedMs, int limitMs, const char* location, LONG totalAborts) {
+    char msg[512];
+    std::snprintf(msg, sizeof(msg),
+        "[srcds_timer_unlock] VScriptWatchdog: Aborted script infinite loop after %d ms (limit=%d ms) at %s (total=%ld)\n",
+        elapsedMs, limitMs, location ? location : "<unknown>", totalAborts);
     g_Core.LogExternal(msg);
 }
 
@@ -1884,6 +2501,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         CleanupThreadWaitableTimer();
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
         if (lpReserved == nullptr) {
+            RemoveVScriptWatchdog();
             RemoveMaxUpdateRateClampFix();
             RemovePackedEntityPoolFix();
             RemoveNetDirectPatch();

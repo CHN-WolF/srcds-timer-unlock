@@ -21,7 +21,7 @@ This guide is written for **32-bit Source Engine SRCDS admins (L4D2, ASRD, and c
   > L4D2 requires the relative path `"../left4dead2/addons/srcds_timer_unlock/srcds_timer_unlock"` in `.vdf`. Always use the `.vdf` from `presets\left4dead2\` rather than the ASRD preset.
 
 - **Alien Swarm: Reactive Drop (`VSP003`)**:
-  1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with timer unlock, direct large-packet sending, `DisableSplitQueue=1`, `AdaptiveSplitFallback=1`, `FixMaxUpdateRateClamp=1`, and both crash fixes pre-enabled).
+  1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with timer unlock, direct large-packet sending, `DisableSplitQueue=1`, `AdaptiveSplitFallback=1`, `FixMaxUpdateRateClamp=1`, both crash fixes, and the `VScriptTimeoutMs=3000` infinite-loop watchdog pre-enabled).
   2. Configure `reactivedrop\cfg\server.cfg` according to your server's upload bandwidth (back up your original `server.cfg` first):
      - **`8M–20M` capped-bandwidth cloud servers**: Copy `presets\reactivedrop\cfg\bandwidth_presets\` to `reactivedrop\cfg\bandwidth_presets\` and add `exec bandwidth_presets/<preset>.cfg` at the **very bottom** of `server.cfg` using the table in Section 2.3 below.
      - **`>=30M` high-bandwidth servers**: Merge the parameters from `presets\reactivedrop\cfg\asrd_100tick_horde_sample.cfg` into `server.cfg`.
@@ -58,6 +58,7 @@ This guide is written for **32-bit Source Engine SRCDS admins (L4D2, ASRD, and c
 | `FixSdkHooksEntityListeners` | `0` | `1` | **ASRD-only `sdkhooks` cross-heap crash fix** (`1` = on, `0` = off): pre-allocates 512 slots for the entity listener list inside the engine's `tier0` memory pool; supports stock `server.dll`, proxied `_server_asrd.dll`, and custom-compiled `server.dll` |
 | `FixPackedEntityPoolClear` | `0` | `1` | **ASRD-only mapchange `CUtlRBTree overflow!` fix** (`1` = on, `0` = off): replaces snapshot pool cleanup on mapchange, lifting the 16-bit RBTree `65,534`-node cap |
 | `FixMaxUpdateRateClamp` | `0` | `1` | **ASRD-only `sv_maxupdaterate` truncation fix** (`1` = on, `0` = off): stops `consistency.dll` from multiplying `sv_maxupdaterate` by `0.999` (`100` → `99.900002`, truncated to integer `99` snapshots/s), restoring full `100` (or `60`) snapshots/s |
+| `VScriptTimeoutMs` | `0` | `3000` | **ASRD-only VScript infinite-loop watchdog** (ms, valid range `100`–`60000`, `0` = off): aborts any top-level VScript execution exceeding this duration, logs the exact `.nut` file and line number, and cleanly unwinds the Squirrel VM call stack to prevent freezes on parkour/small maps with RNG challenges |
 | `LogToConsole` | `1` | `1` | Print load/unload and diagnostic messages to the SRCDS console |
 | `LogToFile` | `1` | `1` | Write logs to `srcds_timer_unlock.log` in the plugin folder |
 
@@ -130,11 +131,11 @@ Loaded as a standard Valve Server Plugin (VSP), `srcds_timer_unlock` applies its
 ### 1. Verify Plugin & Patch Status
 
 - Run `plugin_print` in the SRCDS console and confirm:
-  `SRCDS Per-Process Timer Unlock v1.7 (Zero-Driver, VSP002/003)`
+  `SRCDS Per-Process Timer Unlock v1.8 (Zero-Driver, VSP002/003)`
 - Check `addons\srcds_timer_unlock\srcds_timer_unlock.log`:
-  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | DisableSplitQueue=Off | FixEntityListeners=Off | FixPackedEntityPool=Off | FixMaxUpdateRate=Off`
-  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000+Adaptive(margin=6,Patched@0x...) | DisableSplitQueue=On(Patched@0x...) | FixEntityListeners=OK(...) | FixPackedEntityPool=OK(...) | FixMaxUpdateRate=OK(...)`
-  - Whenever adaptive recovery triggers in-game, the log records `AdaptiveSplitFallback: wire=...B chunks=... unacked=.../... -> NET_SendLong`.
+  - L4D2: `Loaded OK (VSP002) | ... | HighResSleep1=On(150us,mods=3) | MaxDirectPacket=Off | DisableSplitQueue=Off | FixEntityListeners=Off | FixPackedEntityPool=Off | FixMaxUpdateRate=Off | VScriptWatchdog=Off`
+  - ASRD: `Loaded OK (VSP003) | ... | HighResSleep1=On(0us,mods=3) | MaxDirectPacket=60000+Adaptive(margin=6,Patched@0x...) | DisableSplitQueue=On(Patched@0x...) | FixEntityListeners=OK(...) | FixPackedEntityPool=OK(...) | FixMaxUpdateRate=OK(...) | VScriptWatchdog=3000ms(OK@0x...)`
+  - Whenever adaptive recovery triggers in-game, the log records `AdaptiveSplitFallback: wire=...B chunks=... unacked=.../... -> NET_SendLong`; whenever the VScript watchdog aborts a hung script, it records `VScriptWatchdog: Aborted script infinite loop after ... ms (limit=... ms) at <script>:<line>`.
 - Run `程序\SleepTest.exe` offline: Phase 1 should report ~`15.6 ms` (Windows default) and Phase 2 should drop to ~`1.0 ms` under `0.5 ms` timer resolution.
 
 ### 2. ASRD Server Crash When Placing Laser Mines With SourceMod `sdkhooks`
@@ -191,7 +192,16 @@ Loaded as a standard Valve Server Plugin (VSP), `srcds_timer_unlock` applies its
 - **How the Fix Works**: Enable `FixMaxUpdateRateClamp=1` in ASRD's `srcds_timer_unlock.ini` (enabled by default in the ASRD preset). The plugin adjusts `consistency.dll`'s ceiling multiplier in memory to the full `tickrate` without modifying disk files while keeping values above `tickrate` safely clamped.
 - **Outcome**: `sv_maxupdaterate 100` and `sv_minupdaterate 100` remain exact integer `100`, allowing clients to receive the full `100/s` snapshot rate.
 
-### 9. Uninstall
+### 9. ASRD Server Freezes Indefinitely Without Crashing on Mission Start (VScript Infinite Loop)
+
+- **Symptom**: Right after players finish briefing and start the mission, console output stops at `Updating save game summary ...` (never reaching `Selected spawn set:` or `==STARTMISSION==`), `srcds.exe` pegs one CPU core at 100%, and all connected players eventually time out—yet the server process never crashes or writes a `.dmp` file.
+- **Root Cause**: Two defects combine:
+  1. **Unbounded `while` loops in workshop challenge scripts**: Several workshop RNG challenge scripts pick random ground spawn points from map AI navigation nodes (`info_node`) without checking `InfoNodes.GetNumNodes() <= 0` or by incrementing their retry counter after `continue`. On zero-node parkour/race maps or compact maps smaller than the script's minimum spawn distance check, the loop condition can never succeed and spins forever.
+  2. **Stock `vscript.dll`'s built-in timeout is cleared by nested script calls**: Although `vscript.dll` includes a `30 ms` script execution timeout, every nested `DoIncludeScript` call (or scripted entity spawn) unconditionally resets the VM's start timestamp to zero upon return instead of restoring the outer timestamp, completely disabling timeout protection for the remainder of the outer challenge script (`try/catch` blocks and tail-recursive loops also bypass the stock check).
+- **How the Fix Works**: Set `VScriptTimeoutMs=3000` in ASRD's `srcds_timer_unlock.ini` (enabled by default in the ASRD preset, i.e., `3000 ms`). The plugin tracks a single high-resolution deadline across the entire top-level VScript call depth (shared across nested `DoIncludeScript` calls, checking elapsed time once every `4,096` bytecode instructions with negligible overhead). When total execution exceeds the limit, it logs the exact offending `.nut` script path, function name, and line number to both console and `srcds_timer_unlock.log`, raises a Squirrel runtime error, and cleanly unwinds every active call frame (penetrating nested `try/catch` blocks as well).
+- **Outcome**: All parkour/race maps and RNG challenges can remain installed together—incompatible combinations abort the hung script within `3` seconds and proceed straight into the mission without disconnecting players, leaving the Squirrel VM clean for subsequent scripts.
+
+### 10. Uninstall
 
 1. Delete `<game>\addons\srcds_timer_unlock.vdf` and `<game>\addons\srcds_timer_unlock\`.
 2. If you applied power-throttling exemption, run [配置srcds免电源节流.bat](../配置srcds免电源节流.bat) as Administrator and choose `2`.
