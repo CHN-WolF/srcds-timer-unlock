@@ -32,7 +32,7 @@ Drop a game preset into your server's `addons/` folder to apply fixes strictly i
 
 ### ASRD Crash Fixes & Self-Test / Build Kit
 - **Two Dedicated ASRD Stability Fixes**: Ships `FixSdkHooksEntityListeners` (pre-allocates 512 slots in the engine's `tier0` memory pool across stock `server.dll`, proxied `_server_asrd.dll`, and custom-compiled `server.dll` builds to eliminate 9th-listener `0xC0000005` crashes) and `FixPackedEntityPoolClear` (lifts the 16-bit red-black tree `65,534`-node cap to stop mapchange `CUtlRBTree overflow!`), both safely disabled by default for L4D2 and other games.
-- **Throttling Helper & Timer Verifier**: Includes [配置srcds免电源节流.bat](../配置srcds免电源节流.bat), the offline `程序\SleepTest.exe` timer accuracy tester, and a reference 100-tick ASRD bandwidth & AI config.
+- **Throttling Helper, Timer Verifier & Bandwidth Presets**: Includes [配置srcds免电源节流.bat](../配置srcds免电源节流.bat), the offline `程序\SleepTest.exe` timer accuracy tester, 9 ready-to-use `8M–20M` (`60/100 tick`, `8–16 players`) zero-loss vanilla-gameplay presets (`presets/reactivedrop/cfg/bandwidth_presets/`), and a `>=30M` high-bandwidth 100-tick reference config.
 - **Full C++ Source & One-Click Build**: Zero external runtime dependencies, complete C++ source with one-click MSVC build script `src\build.bat`, and ready-to-drop prebuilt binaries in `presets/`.
 
 ---
@@ -53,7 +53,7 @@ Drop a game preset into your server's `addons/` folder to apply fixes strictly i
 
 1. **Copy a preset into your server**:
    - **L4D2**: Merge `presets/left4dead2/addons/` into your server's `left4dead2/addons/`.
-   - **ASRD (100-tick horde)**: Merge `presets/reactivedrop/addons/` (pre-enabled with direct large-packet sending, queue-free splitting, adaptive recovery, full 100/s update rate fix, and both crash fixes) into `reactivedrop/addons/`, and apply reference CVars from `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg` to your `server.cfg`.
+   - **ASRD (60 / 100-tick horde)**: Merge `presets/reactivedrop/addons/` (pre-enabled with direct large-packet sending, queue-free splitting, adaptive recovery, full 100/s update rate fix, and both crash fixes) into `reactivedrop/addons/`; for `8M–20M` capped-bandwidth servers, `exec` the matching preset from `presets/reactivedrop/cfg/bandwidth_presets/` at the bottom of `server.cfg` (or use `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg` for `>=30M` high-bandwidth servers).
 2. **(Recommended) Exempt from background throttling**: Run [配置srcds免电源节流.bat](../配置srcds免电源节流.bat) as Administrator, choose `1`, and drop in `srcds.exe` or your server root folder.
 3. **Start & verify**: Launch `srcds.exe` and run `plugin_print` in console (or inspect `addons/srcds_timer_unlock/srcds_timer_unlock.log`) to confirm `Loaded OK`.
 
@@ -84,7 +84,8 @@ srcds-timer-unlock/
 │       │       ├── srcds_timer_unlock.dll
 │       │       └── srcds_timer_unlock.ini
 │       └── cfg/
-│           └── asrd_100tick_horde_sample.cfg     # Reference 100-tick bandwidth & horde AI CVars
+│           ├── bandwidth_presets/                # 8M–20M (60/100 tick, 8–16p) bandwidth-matched presets
+│           └── asrd_100tick_horde_sample.cfg     # >=30M high-bandwidth 100-tick horde reference CVars
 ├── 程序/
 │   └── SleepTest.exe                             # Sleep(1) timer accuracy self-test (x86)
 └── src/                                          # Full C++ sources & build script

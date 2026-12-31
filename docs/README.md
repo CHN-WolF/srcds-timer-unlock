@@ -32,7 +32,7 @@
 
 ### ASRD 稳定性修复与自检编译套件
 - **两项高发炸服修复**：内置 `FixSdkHooksEntityListeners`（提前在引擎 `tier0` 内存池为实体监听列表预分配 512 槽位，同时兼容官方原版 `server.dll`、代理 `_server_asrd.dll` 与自编译 `server.dll`，根治第 9 个监听器 `0xC0000005` 闪退）与 `FixPackedEntityPoolClear`（解除 16 位红黑树 `65,534` 节点上限，根治大尸潮切图 `CUtlRBTree overflow!`），在 L4D2 等其他游戏中默认关闭、互不干扰。
-- **免节流工具与时钟自检**：附带 [配置srcds免电源节流.bat](../配置srcds免电源节流.bat)、`程序\SleepTest.exe` 不开服时钟精度自检工具，以及 ASRD 100 tick 带宽与大尸潮 AI 参考配置。
+- **免节流工具、时钟自检与分级带宽预设**：附带 [配置srcds免电源节流.bat](../配置srcds免电源节流.bat)、`程序\SleepTest.exe` 不开服时钟精度自检工具，以及针对 `8M~20M`（`60/100 tick`、`8~16 人`）测算的 9 份防丢包原汁原味预设（`presets/reactivedrop/cfg/bandwidth_presets/`）和 `>=30M` 宽裕带宽参考配置。
 - **完整源码与一键编译**：零外部运行库依赖，附带完整 C++ 源码与 MSVC 一键编译脚本 `src\build.bat`，开箱即用预设包已集成编译好的最新二进制。
 
 ---
@@ -53,7 +53,7 @@
 
 1. **按游戏放入预设目录**：
    - **L4D2**：将 `presets/left4dead2/addons/` 合并到服务端的 `left4dead2/addons/`。
-   - **ASRD（100 tick 大尸潮）**：将 `presets/reactivedrop/addons/`（已预开启大封包直发、无排队分片、自适应兜底、满速率修复与两项崩溃修复）合并到服务端的 `reactivedrop/addons/`，并参考 `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg` 调整 `server.cfg`。
+   - **ASRD（60 / 100 tick 大尸潮）**：将 `presets/reactivedrop/addons/`（已预开启大封包直发、无排队分片、自适应兜底、满速率修复与两项崩溃修复）合并到服务端的 `reactivedrop/addons/`；`8M~20M` 固定带宽服务器可从 `presets/reactivedrop/cfg/bandwidth_presets/` 选择匹配带宽与人数的 `.cfg` 在 `server.cfg` 底部 `exec` 加载，`>=30M` 宽裕带宽服务器可参考 `presets/reactivedrop/cfg/asrd_100tick_horde_sample.cfg`。
 2. **（推荐）配置防后台节流**：以管理员身份运行根目录的 [配置srcds免电源节流.bat](../配置srcds免电源节流.bat)，选 `1` 并拖入 `srcds.exe` 或开服根目录。
 3. **启动并核验**：正常启动 `srcds.exe`，在控制台输入 `plugin_print` 或查看 `addons/srcds_timer_unlock/srcds_timer_unlock.log` 确认 `Loaded OK`。
 
@@ -84,7 +84,8 @@ srcds-timer-unlock/
 │       │       ├── srcds_timer_unlock.dll
 │       │       └── srcds_timer_unlock.ini
 │       └── cfg/
-│           └── asrd_100tick_horde_sample.cfg     # ASRD 100 tick 带宽与大尸潮 AI 参考配置
+│           ├── bandwidth_presets/                # 8M~20M (60/100 tick, 8~16人) 按带宽分级防丢包预设
+│           └── asrd_100tick_horde_sample.cfg     # >=30M 宽裕带宽 100 tick 大尸潮参考配置
 ├── 程序/
 │   └── SleepTest.exe                             # Sleep(1) 时钟精度自检工具（x86）
 └── src/                                          # 完整 C++ 源码与编译脚本

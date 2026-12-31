@@ -22,7 +22,9 @@ This guide is written for **32-bit Source Engine SRCDS admins (L4D2, ASRD, and c
 
 - **Alien Swarm: Reactive Drop (`VSP003`)**:
   1. Merge `presets\reactivedrop\addons\` into `reactivedrop\addons\` (its `.vdf` uses `"addons/srcds_timer_unlock/srcds_timer_unlock"`, and `.ini` ships with timer unlock, direct large-packet sending, `DisableSplitQueue=1`, `AdaptiveSplitFallback=1`, `FixMaxUpdateRateClamp=1`, and both crash fixes pre-enabled).
-  2. Merge the network and AI CVars from `presets\reactivedrop\cfg\asrd_100tick_horde_sample.cfg` into `reactivedrop\cfg\server.cfg` (back up your original `server.cfg` first).
+  2. Configure `reactivedrop\cfg\server.cfg` according to your server's upload bandwidth (back up your original `server.cfg` first):
+     - **`8M–20M` capped-bandwidth cloud servers**: Copy `presets\reactivedrop\cfg\bandwidth_presets\` to `reactivedrop\cfg\bandwidth_presets\` and add `exec bandwidth_presets/<preset>.cfg` at the **very bottom** of `server.cfg` using the table in Section 2.3 below.
+     - **`>=30M` high-bandwidth servers**: Merge the parameters from `presets\reactivedrop\cfg\asrd_100tick_horde_sample.cfg` into `server.cfg`.
 
 - **Other 32-bit Source Engine Servers (L4D1 / Portal 2 / CS:GO / TF2 / CS:S)**:
   Copy `srcds_timer_unlock.dll` and `srcds_timer_unlock.ini` (keeping all ASRD-only switches at `0`) into `<game>\addons\srcds_timer_unlock\` and create `<game>\addons\srcds_timer_unlock.vdf` using that game's standard VDF path convention.
@@ -68,6 +70,23 @@ Edit `srcds_timer_unlock.ini` and restart the server to apply:
 | `60000` | **Full Direct Large-Packet UDP (ASRD Recommended)** | Sends compressed snapshots up to `60 KB` as a single UDP packet, bypassing split queueing and the client 1-chunk-per-frame bug. Pair with `DisableSplitQueue=1` + `AdaptiveSplitFallback=1` for both peak smoothness and automatic external drop recovery |
 | `1440` | **Zero-IPv4-Fragmentation Safe MTU** | Sends `1201–1440 B` packets directly (within PPPoE `1464 B` payload MTU) and splits larger packets into `1200 B` chunks. Best paired with `DisableSplitQueue=1` if external routes strictly block IPv4 fragments |
 | `0` | **Disabled (Stock `1200 B`)** | Leaves packet sending untouched (default for L4D2 and all other games). If using `0` on ASRD, keep `net_splitpacket_maxrate <= 144000–180000` to avoid overflowing clients' receive buffers |
+
+### 3. ASRD Bandwidth & Player-Slot Preset Matrix (`presets/reactivedrop/cfg/bandwidth_presets/`)
+
+- **Pain Point & Root Cause**: Applying unlimited-bandwidth settings (`sv_maxrate 786432` and `net_maxcleartime 0.001`) on `8M–20M` cloud servers causes real packet loss (`loss > 0`): because `0.001 s` (`1 ms`) is shorter than a single tick (`10 ms` / `16.7 ms`), the engine clamps rate-limiting wait time to zero after every packet, completely disabling `sv_maxrate` pacing and bursting past cloud NIC token-bucket policers during hordes. Leaving `sv_minrate 0` also traps unconfigured stock clients at their default `10000–30000` rate.
+- **How the Presets Work**: Each preset reserves ~`14%` wire/header burst headroom (~`107.5 KB/s` safe payload per `1 Mbps`), tunes `net_maxcleartime` (`0.03–0.065`) to `peak_packet / sv_maxrate` so `sv_maxrate` converts NIC packet drops into lossless server-side delta merging (`loss = 0`), sets `sv_minrate` to lift stock clients automatically, and leaves all VScript/alien AI timing CVars untouched (**100% vanilla gameplay**). Combinations where bandwidth cannot sustain horde snapshots are omitted:
+
+| Tickrate | Upload BW | Safe Payload | 8–16 Player Viability & Recommendation | Preset File (`bandwidth_presets/`) | `sv_maxrate` | `net_maxcleartime` |
+| :---: | :---: | :---: | :--- | :--- | :---: | :---: |
+| **60 tick** | **8M** | `~860 KB/s` | **Up to 8 players only** (`9–16p` insufficient) | `asrd_60tick_8m_max8p.cfg` | `105000` | `0.065` |
+| **60 tick** | **10M** | `~1075 KB/s` | **8–10 players** (`134000` if locked to 8p) | `asrd_60tick_10m_max10p.cfg` | `108000` | `0.065` |
+| **60 tick** | **12M** | `~1290 KB/s` | **8–12 players** (`160000` if locked to 8p) | `asrd_60tick_12m_max12p.cfg` | `108000` | `0.065` |
+| **60 tick** | **15M** | `~1610 KB/s` | **8–14 players** (use 20M for full 16p hordes) | `asrd_60tick_15m_max14p.cfg` | `115000` | `0.060` |
+| **60 tick** | **20M** | `~2150 KB/s` | **Full 8–16 players** (recommended 16p config) | `asrd_60tick_20m_max16p.cfg` | `135000` | `0.050` |
+| **100 tick** | **8M / 10M** | `860–1075 KB/s` | **Insufficient for 8–16p** → use `60 tick` above | *Omitted (causes heavy choke or loss)* | — | — |
+| **100 tick** | **12M** | `~1290 KB/s` | **8 players max (entry-level minimum)** | `asrd_100tick_12m_max8p.cfg` | `160000` | `0.050` |
+| **100 tick** | **15M** | `~1610 KB/s` | **8 players recommended** (up to 10p; see comments) | `asrd_100tick_15m_8p.cfg` | `200000` | `0.040` |
+| **100 tick** | **20M** | `~2150 KB/s` | **8p zero-choke / up to 12p** (16p requires `>=30M`) | `asrd_100tick_20m_8p.cfg`<br>`asrd_100tick_20m_max12p.cfg` | `260000`<br>`175000` | `0.030`<br>`0.050` |
 
 ---
 
